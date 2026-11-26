@@ -42,6 +42,52 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     await appendAudit(db, tenantId, input)
   }
 
+  // ---- console sign-in ----
+
+  /**
+   * Whether the organisation has an administrator yet. The console asks this
+   * before rendering: with none, the only way in is the setup form.
+   */
+  async function hasAdministrator(): Promise<boolean> {
+    const row = await db.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin'", [tenantId])
+    return (row?.n ?? 0) > 0
+  }
+
+  /**
+   * Create the very first administrator. The check and the insert share one
+   * transaction, so two consoles racing the setup form cannot both win.
+   */
+  async function createFirstAdministrator(input: { name: string; email: string; passwordHash: string }): Promise<User> {
+    return db.transaction(async (tx) => {
+      const row = await tx.get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin'", [tenantId])
+      if ((row?.n ?? 0) > 0) throw new HttpError(409, 'already_initialized')
+      const id = newId('usr')
+      const at = Date.now()
+      await tx.run(
+        'INSERT INTO users (id, tenant_id, name, email, role, status, department_id, created_at, updated_at, password_hash, password_updated_at) '
+        + 'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)',
+        [id, tenantId, input.name, input.email, 'admin', 'active', null, at, at, input.passwordHash, at])
+      await tx.run('UPDATE tenants SET config_revision = config_revision + 1 WHERE id = $1', [tenantId])
+      return { id, name: input.name, email: input.email, role: 'admin', status: 'active', department_id: null, source: null, disabled_by: null }
+    })
+  }
+
+  /** The stored hash for one person, or `null` when they never set a password. */
+  async function passwordHashOf(userId: string): Promise<string | null> {
+    const row = await db.get<{ password_hash: string | null }>(
+      'SELECT password_hash FROM users WHERE tenant_id = $1 AND id = $2', [tenantId, userId])
+    return row?.password_hash ?? null
+  }
+
+  /** Write (or clear, with `null`) a password. Never bumps the config revision: nothing a device receives depends on it. */
+  async function setPassword(userId: string, hash: string | null): Promise<void> {
+    await db.run(
+      'UPDATE users SET password_hash = $1, password_updated_at = $2, updated_at = $2 WHERE tenant_id = $3 AND id = $4',
+      [hash, Date.now(), tenantId, userId])
+  }
+
   async function bumpRevision(): Promise<void> {
     await db.run('UPDATE tenants SET config_revision = config_revision + 1 WHERE id = $1', [tenantId])
   }
@@ -275,6 +321,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
 
   return {
     db, tenantId, audit, bumpRevision, ensureTenant, tenant, signingKey, publicKeys,
+    hasAdministrator, createFirstAdministrator, passwordHashOf, setPassword,
     users, user, userByEmail, userByIdentity, linkIdentity, createUser, updateUser,
     departments, createDepartment, departmentByPath,
     profiles, profile, profileVersions, createProfile, updateProfile, bindings, bind, unbind, profilesFor,

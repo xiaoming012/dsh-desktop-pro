@@ -49,6 +49,9 @@ const config = loadConfig({
 const db = await openDb(process.env.DSH_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite'))
 const app = await createApp({ config, db })
 const base = await app.listen()
+const { createStore } = await import('../apps/server/src/store.ts')
+const { createSealer } = await import('../apps/server/src/crypto.ts')
+const store = createStore(db, 'acme', createSealer(config.secret))
 
 /** A console request. Node's fetch sends no Origin, so crossSiteWrite lets it through. */
 async function call(method, path, body, cookie = '') {
@@ -79,6 +82,30 @@ try {
   const names = columns.map(column => column.name)
   assert.ok(names.includes('password_hash'), 'users has password_hash')
   assert.ok(names.includes('password_updated_at'), 'users has password_updated_at')
+
+  // ---- the store knows whether an administrator exists ----
+
+  assert.equal((await db.get("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin'", ['acme'])).n, 0, 'a fresh tenant has no administrator')
+  assert.equal(await store.hasAdministrator(), false, 'the store agrees the tenant is empty')
+
+  const created = await store.createFirstAdministrator({ name: 'Ada', email: 'ada@acme.example', passwordHash: hashPassword('GoodPass1') })
+  assert.equal(created.role, 'admin', 'the first administrator is an admin')
+  assert.equal(created.email, 'ada@acme.example', 'the e-mail is stored as given')
+  assert.equal(await store.hasAdministrator(), true, 'now there is an administrator')
+  assert.notEqual(await store.passwordHashOf(created.id), null, 'the hash is readable back')
+  assert.equal(await store.passwordHashOf('usr_missing'), null, 'an unknown id has no hash')
+
+  await assert.rejects(
+    () => store.createFirstAdministrator({ name: 'Eve', email: 'eve@acme.example', passwordHash: hashPassword('GoodPass2') }),
+    (error) => error.status === 409 && error.code === 'already_initialized',
+    'a second first-run setup is refused',
+  )
+  assert.equal((await db.get("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = 'admin'", ['acme'])).n, 1, 'the refused setup created nobody')
+
+  await store.setPassword(created.id, null)
+  assert.equal(await store.passwordHashOf(created.id), null, 'clearing a password is possible')
+  await store.setPassword(created.id, hashPassword('GoodPass1'))
+  assert.notEqual(await store.passwordHashOf(created.id), null, 'setting it again is possible')
 
   console.log('[check-console-auth] migration OK')
 } finally {
