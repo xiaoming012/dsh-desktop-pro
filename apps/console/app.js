@@ -80,6 +80,10 @@ function shell(crumbs, content) {
     const menu = h('div', { class: 'menu', role: 'menu' },
       h('div', { class: 'menu-head' }, h('div', { class: 'cell-title' }, displayName()), h('div', { class: 'cell-sub' }, ROLE_LABEL[me.role] ?? me.role)),
       h('a', { href: '#/distribution', role: 'menuitem', onclick: () => menuHost.replaceChildren() }, icon('download'), t('注册与分发')),
+      me.role !== 'bootstrap' && h('button', {
+        role: 'menuitem',
+        onclick: async () => { menuHost.replaceChildren(); (await import('./page-password.js')).openChangePassword() },
+      }, icon('key'), t('修改密码')),
       h('button', { role: 'menuitem', onclick: async () => { await api('POST', '/admin/api/logout'); history.replaceState(null, '', location.pathname); location.reload() } }, icon('logout'), t('退出登录')))
     menuHost.replaceChildren(menu)
     document.addEventListener('click', function away(click) {
