@@ -162,6 +162,47 @@ try {
       [409, 'already_initialized'], 'a second setup is refused')
 
     console.log('[check-console-auth] setup OK')
+
+    // ---- password login ----
+
+    const wrongPassword = await freshCall('POST', '/admin/api/login', { email: 'ada@fresh.example', password: 'WrongPass1' })
+    const unknownEmail = await freshCall('POST', '/admin/api/login', { email: 'nobody@fresh.example', password: 'WrongPass1' })
+    assert.deepEqual([wrongPassword.status, wrongPassword.body.error], [401, 'invalid_credentials'], 'a wrong password is refused')
+    assert.deepEqual([unknownEmail.status, unknownEmail.body.error], [401, 'invalid_credentials'], 'an unknown address is refused')
+    assert.deepEqual(wrongPassword.body, unknownEmail.body, 'both refusals are indistinguishable')
+
+    const loggedIn = await freshCall('POST', '/admin/api/login', { email: 'ADA@fresh.example', password: 'GoodPass1' })
+    assert.equal(loggedIn.status, 200, 'the right password signs in, case-insensitively on the e-mail')
+    const loginMe = await freshCall('GET', '/admin/api/me', undefined, loggedIn.cookie)
+    assert.equal(loginMe.body.role, 'admin', 'the login session is an administrator')
+
+    // A person with no password at all: the SSO and directory path.
+    await freshDb.run("INSERT INTO users (id, tenant_id, name, email, role, status, department_id, created_at, updated_at) VALUES ($1, $2, $3, $4, 'admin', 'active', NULL, $5, $6)",
+      ['usr_nopass', 'fresh', 'Sso Only', 'sso@fresh.example', Date.now(), Date.now()])
+    assert.deepEqual(await (async () => { const r = await freshCall('POST', '/admin/api/login', { email: 'sso@fresh.example', password: 'GoodPass1' }); return [r.status, r.body.error] })(),
+      [403, 'no_password'], 'an account without a password is refused explicitly')
+
+    // A member cannot open the console even with the right password.
+    await freshDb.run("INSERT INTO users (id, tenant_id, name, email, role, status, department_id, created_at, updated_at, password_hash) VALUES ($1, $2, $3, $4, 'member', 'active', NULL, $5, $6, $7)",
+      ['usr_member', 'fresh', 'Member', 'member@fresh.example', Date.now(), Date.now(), hashPassword('GoodPass1')])
+    assert.deepEqual(await (async () => { const r = await freshCall('POST', '/admin/api/login', { email: 'member@fresh.example', password: 'GoodPass1' }); return [r.status, r.body.error] })(),
+      [403, 'not_an_administrator'], 'members cannot open the console')
+
+    // A disabled administrator is refused.
+    await freshDb.run("INSERT INTO users (id, tenant_id, name, email, role, status, department_id, created_at, updated_at, password_hash) VALUES ($1, $2, $3, $4, 'admin', 'disabled', NULL, $5, $6, $7)",
+      ['usr_disabled', 'fresh', 'Disabled', 'off@fresh.example', Date.now(), Date.now(), hashPassword('GoodPass1')])
+    assert.deepEqual(await (async () => { const r = await freshCall('POST', '/admin/api/login', { email: 'off@fresh.example', password: 'GoodPass1' }); return [r.status, r.body.error] })(),
+      [403, 'user_disabled'], 'a disabled account is refused')
+
+    // ---- lockout: five misses, then refuse for a while ----
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      await freshCall('POST', '/admin/api/login', { email: 'ada@fresh.example', password: 'WrongPass1' })
+    }
+    const locked = await freshCall('POST', '/admin/api/login', { email: 'ada@fresh.example', password: 'GoodPass1' })
+    assert.deepEqual([locked.status, locked.body.error], [429, 'too_many_attempts'], 'the sixth attempt is refused even with the right password')
+
+    console.log('[check-console-auth] login OK')
   } finally {
     await freshApp.close()
     rmSync(freshWork, { recursive: true, force: true })

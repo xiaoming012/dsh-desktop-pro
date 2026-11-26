@@ -16,7 +16,7 @@ import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
 import { messagePage, pageLanguage, signInPage } from './pages.ts'
 import { createComposer, type Composer } from './compose.ts'
 import type { ServerConfig } from './config.ts'
-import { createSealer, hashPassword, newId, passwordProblem } from './crypto.ts'
+import { createSealer, hashPassword, newId, passwordProblem, verifyPassword } from './crypto.ts'
 import { parseCsv } from './csv.ts'
 import type { Db } from './db.ts'
 import { createGateway } from './gateway.ts'
@@ -340,6 +340,35 @@ export async function createApp(options: AppOptions): Promise<App> {
   // ---------- first-run setup ----------
 
   /**
+   * Failed password attempts per e-mail, in this process. Five misses lock the
+   * address for five minutes; a success clears the count. Like `usedProofs`,
+   * this is per instance: a multi-instance deployment counts each separately.
+   */
+  const passwordFailures = new Map<string, { count: number; lockedUntil: number }>()
+  const PASSWORD_LOCK_AFTER = 5
+  const PASSWORD_LOCK_MS = 5 * 60_000
+
+  function passwordLock(email: string): number {
+    const entry = passwordFailures.get(email)
+    if (entry === undefined) return 0
+    if (entry.lockedUntil > Date.now()) return entry.lockedUntil
+    // Only an expired lock is cleared. An unlocked entry still carries its
+    // failure count: dropping it here would restart the count on every attempt.
+    if (entry.lockedUntil !== 0) passwordFailures.delete(email)
+    return 0
+  }
+
+  function notePasswordFailure(email: string): void {
+    const entry = passwordFailures.get(email) ?? { count: 0, lockedUntil: 0 }
+    entry.count += 1
+    if (entry.count >= PASSWORD_LOCK_AFTER) entry.lockedUntil = Date.now() + PASSWORD_LOCK_MS
+    passwordFailures.set(email, entry)
+  }
+
+  /** One scrypt run against a throwaway hash, so an unknown address costs the same as a wrong password. */
+  const DUMMY_PASSWORD_HASH = hashPassword('timing-equaliser-not-a-real-password')
+
+  /**
    * The console asks this before rendering: with no administrator yet, the only
    * way in is the setup form. It answers with a boolean and nothing else.
    */
@@ -358,6 +387,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (email === '' || email.length > 254 || !EMAIL.test(email)) throw new HttpError(400, 'invalid_email')
     const password = typeof body.password === 'string' ? body.password : ''
     if (passwordProblem(password) !== null) throw new HttpError(400, 'weak_password')
+    // Fail before spending an scrypt hash on a request that cannot succeed. The
+    // in-transaction check below stays authoritative; this only avoids the cost.
+    if (await store.hasAdministrator()) throw new HttpError(409, 'already_initialized')
     let person
     try {
       person = await store.createFirstAdministrator({ name, email, passwordHash: hashPassword(password) })
@@ -368,6 +400,50 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw error
     }
     await store.audit({ actorType: 'admin', actorId: person.id, action: 'console.setup', detail: { email } })
+    const session = await auth.consoleSession(person)
+    setCookie(res, CONSOLE_COOKIE, session, { secure: secureCookies, maxAge: config.refreshTokenDays * 86_400 })
+    sendJson(res, 200, { ok: true })
+  })
+
+  /**
+   * E-mail and password. A wrong password and an unknown address answer exactly
+   * alike. An account that never set a password is refused explicitly
+   * (`no_password`), because SSO or the directory are its only doors; the reason
+   * for every refusal goes to the audit log.
+   */
+  router.post('/admin/api/login', async ({ req, res }) => {
+    const body = await readJson(req) as { email?: unknown; password?: unknown }
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+    const password = typeof body.password === 'string' ? body.password : ''
+    const lockedUntil = passwordLock(email)
+    if (lockedUntil > 0) {
+      res.setHeader('retry-after', String(Math.ceil((lockedUntil - Date.now()) / 1000)))
+      await store.audit({ actorType: 'admin', action: 'console.login.locked', detail: { email } })
+      throw new HttpError(429, 'too_many_attempts')
+    }
+    const person = email === '' ? undefined : await store.userByEmail(email)
+    const stored = person === undefined ? null : await store.passwordHashOf(person.id)
+    // Always run one scrypt, even for an unknown address: the timing must not
+    // tell an attacker which e-mails exist.
+    const matches = stored === null ? (verifyPassword(password, DUMMY_PASSWORD_HASH), false) : verifyPassword(password, stored)
+    // `stored !== null` guards the deliberate no-password case below: the comma
+    // expression above yields false for it, but it is not a wrong password.
+    if (person === undefined || (stored !== null && !matches)) {
+      notePasswordFailure(email)
+      await store.audit({ actorType: 'admin', action: 'login.refused', detail: { email, method: 'password' } })
+      throw new HttpError(401, 'invalid_credentials')
+    }
+    if (stored === null) {
+      await store.audit({ actorType: 'admin', action: 'login.refused', detail: { email, reason: 'no_password' } })
+      throw new HttpError(403, 'no_password')
+    }
+    if (person.status !== 'active') {
+      await store.audit({ actorType: 'admin', action: 'login.refused', detail: { email, reason: 'disabled' } })
+      throw new HttpError(403, 'user_disabled')
+    }
+    passwordFailures.delete(email)
+    // Console sign-in only. It also closes the bootstrap token on the first real
+    // administrator, the same behaviour SSO sign-in already has.
     const session = await auth.consoleSession(person)
     setCookie(res, CONSOLE_COOKIE, session, { secure: secureCookies, maxAge: config.refreshTokenDays * 86_400 })
     sendJson(res, 200, { ok: true })
