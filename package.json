@@ -67,6 +67,7 @@
     "check:protocol": "node scripts/check-protocol.mjs",
     "check:enterprise": "node scripts/check-enterprise-reconcile.mjs",
     "check:server": "node scripts/check-server.mjs",
+    "check:console-auth": "node scripts/check-console-auth.mjs",
     "check:gateway": "node scripts/check-gateway.mjs",
     "check:market": "node scripts/check-market.mjs",
     "check:oidc": "node scripts/check-oidc.mjs",
