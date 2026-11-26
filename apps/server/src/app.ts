@@ -16,7 +16,7 @@ import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
 import { messagePage, pageLanguage, signInPage } from './pages.ts'
 import { createComposer, type Composer } from './compose.ts'
 import type { ServerConfig } from './config.ts'
-import { createSealer, newId } from './crypto.ts'
+import { createSealer, hashPassword, newId, passwordProblem } from './crypto.ts'
 import { parseCsv } from './csv.ts'
 import type { Db } from './db.ts'
 import { createGateway } from './gateway.ts'
@@ -335,6 +335,42 @@ export async function createApp(options: AppOptions): Promise<App> {
       })
     }
     sendJson(ctx.res, 200, { accepted: events.length })
+  })
+
+  // ---------- first-run setup ----------
+
+  /**
+   * The console asks this before rendering: with no administrator yet, the only
+   * way in is the setup form. It answers with a boolean and nothing else.
+   */
+  router.get('/admin/api/setup-state', async ({ res }) => {
+    sendJson(res, 200, { needsSetup: !await store.hasAdministrator() })
+  })
+
+  /**
+   * Create the first administrator. Unauthenticated by necessity — there is
+   * nobody to authenticate as yet — and closed for good once one exists.
+   */
+  router.post('/admin/api/setup', async ({ req, res }) => {
+    const body = await readJson(req) as { name?: unknown; email?: unknown; password?: unknown }
+    const name = str(body.name, 'name')
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+    if (email === '' || email.length > 254 || !EMAIL.test(email)) throw new HttpError(400, 'invalid_email')
+    const password = typeof body.password === 'string' ? body.password : ''
+    if (passwordProblem(password) !== null) throw new HttpError(400, 'weak_password')
+    let person
+    try {
+      person = await store.createFirstAdministrator({ name, email, passwordHash: hashPassword(password) })
+    } catch (error) {
+      // Two consoles racing the form on PostgreSQL: the loser hits a
+      // serialisation failure rather than the in-transaction count check.
+      if ((error as { code?: unknown }).code === '40001') throw new HttpError(409, 'already_initialized')
+      throw error
+    }
+    await store.audit({ actorType: 'admin', actorId: person.id, action: 'console.setup', detail: { email } })
+    const session = await auth.consoleSession(person)
+    setCookie(res, CONSOLE_COOKIE, session, { secure: secureCookies, maxAge: config.refreshTokenDays * 86_400 })
+    sendJson(res, 200, { ok: true })
   })
 
   // ---------- console sign-in ----------

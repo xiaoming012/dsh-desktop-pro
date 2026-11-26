@@ -108,6 +108,64 @@ try {
   assert.notEqual(await store.passwordHashOf(created.id), null, 'setting it again is possible')
 
   console.log('[check-console-auth] migration OK')
+
+  // ---- first-run setup ----
+
+  assert.deepEqual((await call('GET', '/admin/api/setup-state')).body, { needsSetup: false }, 'with an administrator, setup is closed')
+  assert.deepEqual(await (async () => { const r = await call('POST', '/admin/api/setup', { name: 'Eve', email: 'eve@acme.example', password: 'GoodPass2' }); return [r.status, r.body.error] })(),
+    [409, 'already_initialized'], 'setup refuses when an administrator exists')
+
+  // A second tenant with no administrator at all: the real first-run path.
+  const freshWork = mkdtempSync(join(tmpdir(), 'dsh-console-setup-'))
+  const freshConfig = loadConfig({
+    DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'y'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+    DSH_TENANT_ID: 'fresh', DSH_TENANT_NAME: 'Fresh', DSH_GATEWAY: 'none',
+    DSH_DEV_LOGIN: '1', DSH_BOOTSTRAP_TOKEN: 'fresh-bootstrap',
+  })
+  const freshDb = await openDb('sqlite:' + join(freshWork, 'fresh.sqlite'))
+  const freshApp = await createApp({ config: freshConfig, db: freshDb })
+  const freshBase = await freshApp.listen()
+  async function freshCall(method, path, body, cookie = '') {
+    const response = await fetch(freshBase + path, {
+      method,
+      headers: { ...cookie !== '' && { cookie }, ...body !== undefined && { 'content-type': 'application/json' } },
+      ...body !== undefined && { body: JSON.stringify(body) },
+    })
+    const text = await response.text()
+    return { status: response.status, body: text.startsWith('{') ? JSON.parse(text) : text, cookie: (response.headers.get('set-cookie') ?? '').split(';')[0] }
+  }
+  try {
+    assert.deepEqual((await freshCall('GET', '/admin/api/setup-state')).body, { needsSetup: true }, 'an empty tenant needs setup')
+
+    assert.deepEqual(await (async () => { const r = await freshCall('POST', '/admin/api/setup', { name: '', email: 'a@b.c', password: 'GoodPass1' }); return [r.status, r.body.error] })(),
+      [400, 'invalid_name'], 'a blank name is refused')
+    assert.deepEqual(await (async () => { const r = await freshCall('POST', '/admin/api/setup', { name: 'Ada', email: 'not-an-email', password: 'GoodPass1' }); return [r.status, r.body.error] })(),
+      [400, 'invalid_email'], 'a malformed e-mail is refused')
+    assert.deepEqual(await (async () => { const r = await freshCall('POST', '/admin/api/setup', { name: 'Ada', email: 'ada@fresh.example', password: 'weakpass' }); return [r.status, r.body.error] })(),
+      [400, 'weak_password'], 'a weak password is refused')
+    assert.equal((await freshDb.get("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1", ['fresh'])).n, 0, 'refused setups create nobody')
+
+    const setup = await freshCall('POST', '/admin/api/setup', { name: 'Ada', email: 'Ada@Fresh.Example', password: 'GoodPass1' })
+    assert.equal(setup.status, 200, 'setup succeeds')
+    assert.ok(setup.cookie.startsWith('dsh_console='), 'setup signs the new administrator in')
+    assert.deepEqual((await freshCall('GET', '/admin/api/setup-state')).body, { needsSetup: false }, 'setup is closed afterwards')
+
+    const me = await freshCall('GET', '/admin/api/me', undefined, setup.cookie)
+    assert.equal(me.status, 200, 'the session cookie works')
+    assert.equal(me.body.role, 'admin', 'the session is an administrator')
+
+    // The address was submitted in mixed case; sign-in lower-cases before lookup,
+    // so the stored row must be lower-case too or the administrator cannot log in.
+    assert.equal((await freshDb.get("SELECT email FROM users WHERE tenant_id = $1 AND role = 'admin'", ['fresh'])).email, 'ada@fresh.example', 'the e-mail is stored lower-cased')
+
+    assert.deepEqual(await (async () => { const r = await freshCall('POST', '/admin/api/setup', { name: 'Eve', email: 'eve@fresh.example', password: 'GoodPass2' }); return [r.status, r.body.error] })(),
+      [409, 'already_initialized'], 'a second setup is refused')
+
+    console.log('[check-console-auth] setup OK')
+  } finally {
+    await freshApp.close()
+    rmSync(freshWork, { recursive: true, force: true })
+  }
 } finally {
   await app.close()
   rmSync(work, { recursive: true, force: true })
