@@ -434,3 +434,14 @@ textarea.skill.tall { min-height: 380px; width: 100%; }
 }
 .section-title.split { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .field .check input[type="radio"], .field .check input[type="checkbox"] { width: 16px; height: 16px; }
+
+/* Password strength: width and tone follow the rules in page-setup.js. */
+.strength { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
+.strength-track { flex: 1; height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.strength-track > span { display: block; height: 100%; width: 0; transition: width .15s ease; background: var(--bad); }
+.strength.mid .strength-track > span { background: var(--warn); }
+.strength.strong .strength-track > span,
+.strength.strong-plus .strength-track > span { background: var(--ok); }
+.strength-label { font-size: 11px; color: var(--text-2); min-width: 2.5em; }
+.login-card .error { font-size: 12.5px; color: var(--bad); margin: 0 0 12px; min-height: 1em; }
+.login-card .alt { display: block; margin-top: 16px; text-align: center; font-size: 13px; }

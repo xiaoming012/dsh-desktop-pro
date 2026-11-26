@@ -1,7 +1,7 @@
 // Changing your own console password, from the avatar menu.
 import { api } from './api.js'
 import { t } from './i18n.js'
-import { button, field, h, openDialog, toast } from './ui.js'
+import { button, field, h, openDialog } from './ui.js'
 import { passwordAcceptable, strengthMeter } from './page-setup.js'
 
 export function openChangePassword() {
@@ -24,6 +24,7 @@ export function openChangePassword() {
       }
       next.addEventListener('input', revalidate)
       confirm.addEventListener('input', revalidate)
+      revalidate()
 
       async function submit() {
         error.textContent = ''
@@ -31,9 +32,9 @@ export function openChangePassword() {
         try {
           await api('POST', '/admin/api/change-password', { currentPassword: current.value, newPassword: next.value })
           close(true)
-          toast(t('密码已修改，请重新登录'))
-          // The server already revoked this session, so returning to the login
-          // form is the only coherent next step.
+          // The server already revoked this session and the reload that follows
+          // discards anything shown here, so returning to the login form is the
+          // only coherent next step.
           location.reload()
         } catch (failure) {
           error.textContent = failure.message

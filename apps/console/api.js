@@ -56,6 +56,14 @@ function describeError(code, status) {
     invalid_distribution: t('请选择下发方式。'),
     invalid_skill: t('Skill 内容有误。'),
     skill_not_found: t('这个 Skill 不存在。'),
+    invalid_credentials: t('邮箱或密码不正确'),
+    no_password: t('该账号未设置密码'),
+    not_an_administrator: t('仅管理员可登录控制台'),
+    user_disabled: t('该账号已被停用'),
+    too_many_attempts: t('尝试次数过多，请稍后再试'),
+    weak_password: t('至少 8 位，包含大小写字母和数字'),
+    already_initialized: t('这台服务端已经创建过管理员。'),
+    bootstrap_password_forbidden: t('请用管理员账号登录后再修改密码。'),
   })[code] ?? tf('请求失败（HTTP {status}）', { status })
 }
 
