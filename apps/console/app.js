@@ -215,6 +215,12 @@ try {
   lastHash = location.hash
   await route()
 } catch (error) {
-  if (error.status === 401) login()
-  else toast(error.message, 'bad')
+  if (error.status !== 401) toast(error.message, 'bad')
+  else {
+    // No administrator yet means there is nobody to sign in as: show setup.
+    let needsSetup = false
+    try { needsSetup = (await api('GET', '/admin/api/setup-state')).needsSetup } catch { needsSetup = false }
+    if (needsSetup) (await import('./page-setup.js')).render(root)
+    else login()
+  }
 }
