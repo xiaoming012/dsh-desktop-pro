@@ -14,6 +14,15 @@ export function passwordStrength(value) {
   return /[^A-Za-z0-9]/.test(value) ? 'strong-plus' : 'strong'
 }
 
+/**
+ * Whether the server will accept this password. Mirrors `passwordProblem` in
+ * `apps/server/src/crypto.ts` — keep the two in step. The meter above is
+ * feedback; only this decides whether the button is enabled.
+ */
+export function passwordAcceptable(value) {
+  return value.length >= 8 && /[a-z]/.test(value) && /[A-Z]/.test(value) && /[0-9]/.test(value)
+}
+
 /** A meter whose width and tone follow the strength. Returns it so callers can update it. */
 export function strengthMeter() {
   const fill = h('span')
@@ -42,7 +51,7 @@ export function render(root) {
   const revalidate = () => {
     meter.update(password.value)
     const mismatch = confirm.value !== '' && confirm.value !== password.value
-    const weak = password.value !== '' && passwordStrength(password.value) === 'weak'
+    const weak = password.value !== '' && !passwordAcceptable(password.value)
     const complete = name.value.trim() !== '' && email.value.trim() !== '' && password.value !== '' && confirm.value !== ''
     submit.disabled = weak || mismatch || !complete
     error.textContent = mismatch ? t('两次输入的密码不一致') : ''

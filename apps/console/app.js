@@ -1,7 +1,7 @@
 // Shell, routing and sign-in.
 import { lang, setLang, t, tf } from './i18n.js'
 import { api, ROLE_LABEL } from './api.js'
-import { button, h, icon, initials, toast } from './ui.js'
+import { button, field, h, icon, initials, toast } from './ui.js'
 import * as overview from './page-overview.js'
 import * as members from './page-members.js'
 import * as profiles from './page-profiles.js'
@@ -184,28 +184,60 @@ window.addEventListener('hashchange', () => {
 window.addEventListener('beforeunload', (event) => { if (dirty) event.preventDefault() })
 
 function login() {
-  const token = h('input', { type: 'password', autocomplete: 'off', id: 'bootstrap-token' })
+  const email = h('input', { id: 'login-email', type: 'email', autocomplete: 'username', required: true, placeholder: 'name@example.com' })
+  const password = h('input', { id: 'login-password', type: 'password', autocomplete: 'current-password', required: true })
   const error = h('div', { class: 'error', role: 'alert' })
-  const submit = async (event) => {
-    event.preventDefault()
-    try {
-      await api('POST', '/admin/api/session', { token: token.value })
-      location.reload()
-    } catch (failure) {
-      error.textContent = failure.status === 401 ? t('令牌不正确。') : failure.message
-    }
-  }
-  root.replaceChildren(h('main', { class: 'login' }, h('div', { class: 'login-card' },
-    h('div', { class: 'login-top' }, h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }), languageSwitch()),
-    h('h1', {}, t('登录 DSH Desktop Pro 控制台')),
-    h('p', {}, t('管理员和审计员使用企业账号登录。')),
-    h('a', { class: 'btn primary wide', href: '/admin/login' }, t('使用企业账号登录')),
-    h('details', {},
-      h('summary', {}, t('还没有管理员？使用初始管理员令牌')),
-      h('form', { onsubmit: submit },
-        h('div', { class: 'field' }, h('label', { for: 'bootstrap-token' }, t('初始管理员令牌')), token,
-          h('div', { class: 'help' }, t('部署时设置的 DSH_BOOTSTRAP_TOKEN。建好管理员后，请从服务端配置里删除它。')), error),
-        button(t('用令牌登录'), { type: 'submit', kind: 'wide' }))))))
+  const submit = button(t('登录'), { kind: 'primary wide', type: 'submit' })
+
+  const form = h('form', {
+    onsubmit: async (event) => {
+      event.preventDefault()
+      error.textContent = ''
+      submit.disabled = true
+      try {
+        await api('POST', '/admin/api/login', { email: email.value.trim(), password: password.value })
+        // Reload rather than navigate: the hash still names the page they were
+        // on when the session expired, so they land back where they were.
+        location.reload()
+      } catch (failure) {
+        error.textContent = failure.message
+        submit.disabled = false
+        password.select()
+      }
+    },
+  },
+  h('div', { class: 'login-top' }, h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }), languageSwitch()),
+  h('h1', {}, t('登录 DSH Desktop Pro 控制台')),
+  h('p', {}, t('管理员和审计员使用企业账号登录。')),
+  field(t('邮箱'), email),
+  field(t('密码'), password),
+  error,
+  submit,
+  h('a', { class: 'alt', href: '/admin/login' }, t('使用企业 SSO 登录') + ' →'))
+
+  // The bootstrap token is still the way in on a deployment that has an
+  // administrator row but no password yet.
+  const token = h('input', { type: 'password', autocomplete: 'off', id: 'bootstrap-token' })
+  const tokenError = h('div', { class: 'error', role: 'alert' })
+  const tokenForm = h('form', {
+    onsubmit: async (event) => {
+      event.preventDefault()
+      tokenError.textContent = ''
+      try {
+        await api('POST', '/admin/api/session', { token: token.value })
+        location.reload()
+      } catch (failure) {
+        tokenError.textContent = failure.status === 401 ? t('令牌不正确。') : failure.message
+      }
+    },
+  },
+  field(t('初始管理员令牌'), token, t('部署时设置的 DSH_BOOTSTRAP_TOKEN。建好管理员后，请从服务端配置里删除它。')),
+  tokenError,
+  button(t('用令牌登录'), { type: 'submit', kind: 'wide' }))
+
+  root.replaceChildren(h('main', { class: 'login' }, h('div', { class: 'login-card' }, form,
+    h('details', {}, h('summary', {}, t('还没有管理员？使用初始管理员令牌')), tokenForm))))
+  email.focus()
 }
 
 document.title = t('DSH Desktop Pro 控制台')

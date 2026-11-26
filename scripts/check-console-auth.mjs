@@ -14,6 +14,15 @@ import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 
+// The console's `i18n.js` stamps the language onto `document` while it loads, so
+// the console helpers are reachable from Node only with that one property there
+// (the same stub `check-permissions.mjs` installs). Nothing else in the console
+// touches the DOM until a page renders, so nothing else is needed.
+const originalDocument = globalThis.document
+globalThis.document ??= { documentElement: {} }
+const { passwordAcceptable } = await import('../apps/console/page-setup.js')
+globalThis.document = originalDocument
+
 // ---- the hash format ----
 
 const stored = hashPassword('GoodPass1')
@@ -32,6 +41,17 @@ assert.equal(passwordProblem('ALLUPPERCASE1'), 'weak_password', 'needs a lowerca
 assert.equal(passwordProblem('NoDigitsHere'), 'weak_password', 'needs a digit')
 assert.equal(passwordProblem('GoodPass1'), null, 'eight characters with every class passes')
 assert.equal(passwordProblem('GoodPass1!'), null, 'a symbol is allowed but not required')
+
+// The console's gate must agree with the server's rule, or it offers a form that
+// the server then rejects.
+assert.equal(passwordAcceptable('GoodPass1'), true, 'the console accepts what the server accepts')
+assert.equal(passwordAcceptable('abcdefg1'), false, 'two character classes are not enough, though the meter calls it mid')
+assert.equal(passwordAcceptable('ABCDEFG1'), false, 'two character classes are not enough, upper only')
+assert.equal(passwordAcceptable('abcdefGh'), false, 'two character classes are not enough, no digit')
+assert.equal(passwordAcceptable('GoodPas'), false, 'under eight characters is not acceptable')
+for (const sample of ['GoodPass1', 'abcdefg1', 'ABCDEFG1', 'abcdefGh', 'GoodPas', 'NoDigitsHere', '']) {
+  assert.equal(passwordAcceptable(sample), passwordProblem(sample) === null, 'the console and the server agree on ' + JSON.stringify(sample))
+}
 
 console.log('[check-console-auth] password helpers OK')
 
