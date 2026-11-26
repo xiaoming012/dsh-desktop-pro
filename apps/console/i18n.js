@@ -1,19 +1,12 @@
-// Console language: Chinese source strings, English from a dictionary.
-// The choice is remembered per browser; switching reloads the page so module-level labels follow.
+// Console language: Chinese only. This console ships to Chinese intranets, so
+// there is no switch and the browser's own language is not consulted — a laptop
+// set to English must still show Chinese. The English dictionary stays for now;
+// `t` still maps through it, so re-enabling a second language is a small change.
 import { EN } from './i18n-en.js'
 
-const STORAGE_KEY = 'dsh-console-lang'
-
-function initial() {
-  try {
-    const saved = localStorage.getItem(STORAGE_KEY)
-    if (saved === 'zh' || saved === 'en') return saved
-  } catch { /* storage unavailable: follow the browser */ }
-  return (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
-}
-
-export const lang = initial()
-document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
+/** @type {string} */
+export const lang = 'zh'
+document.documentElement.lang = 'zh-CN'
 
 /** A Chinese source string in the current language. */
 export function t(text) {
@@ -23,9 +16,4 @@ export function t(text) {
 /** A template with {name} placeholders, translated first, then filled in. */
 export function tf(template, values) {
   return t(template).replace(/\{(\w+)\}/g, (match, key) => (values[key] === undefined ? match : String(values[key])))
-}
-
-export function setLang(next) {
-  try { localStorage.setItem(STORAGE_KEY, next) } catch { /* the reload still applies it for this visit */ }
-  location.reload()
 }

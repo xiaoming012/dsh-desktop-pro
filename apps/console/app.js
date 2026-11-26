@@ -1,5 +1,5 @@
 // Shell, routing and sign-in.
-import { lang, setLang, t, tf } from './i18n.js'
+import { lang, t, tf } from './i18n.js'
 import { api, ROLE_LABEL } from './api.js'
 import { button, field, h, icon, initials, toast } from './ui.js'
 import * as overview from './page-overview.js'
@@ -109,7 +109,6 @@ function shell(crumbs, content) {
         crumb.href && index < crumbs.length - 1 ? h('a', { href: crumb.href }, crumb.label) : h('span', { class: 'here' }, crumb.label),
       ])),
       h('div', { class: 'spacer' }),
-      languageSwitch(),
       h('a', { class: 'btn ghost small', href: 'https://github.com/bruc3van/dsh-desktop-pro/blob/main/docs/enterprise' + (lang === 'zh' ? '.zh' : '') + '.md', target: '_blank', rel: 'noreferrer' }, icon('book'), t('部署指南')),
       h('button', { class: 'menu-trigger', onclick: toggleMenu, 'aria-haspopup': 'menu' }, h('span', { class: 'avatar' }, initials(displayName())), h('span', {}, displayName()), icon('down')),
       menuHost),
@@ -119,20 +118,6 @@ function shell(crumbs, content) {
 /** The bootstrap session has no person behind it; name it in the console's language. */
 function displayName() {
   return me.role === 'bootstrap' ? t('初始管理员') : me.name
-}
-
-/** 中文 / English, remembered in this browser. Unsaved edits are guarded like any navigation. */
-function languageSwitch() {
-  return h('div', { class: 'lang-switch', role: 'group', 'aria-label': 'Language' },
-    [['zh', '中文'], ['en', 'EN']].map(([code, label]) => h('button', {
-      type: 'button', class: code === lang ? 'active' : null, 'aria-pressed': code === lang ? 'true' : 'false', lang: code === 'zh' ? 'zh-CN' : 'en',
-      onclick: () => {
-        if (code === lang) return
-        if (dirty && !confirm(t('有未保存的修改，离开会丢失。确定离开吗？'))) return
-        dirty = false
-        setLang(code)
-      },
-    }, label)))
 }
 
 /** What every page receives. */
@@ -210,7 +195,7 @@ function login() {
       }
     },
   },
-  h('div', { class: 'login-top' }, h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }), languageSwitch()),
+  h('div', { class: 'login-top' }, h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' })),
   h('h1', {}, t('登录 DSH Desktop Pro 控制台')),
   h('p', {}, t('管理员和审计员使用企业账号登录。')),
   field(t('邮箱'), email),

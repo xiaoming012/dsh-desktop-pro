@@ -342,12 +342,7 @@ dialog.drawer .dialog-body { flex: 1; }
 .integrity:not(:empty) { margin: -8px 0 12px; }
 table.data td .title-line { flex-wrap: nowrap; }
 
-/* Language switch: two small segments in the top bar and on the sign-in card. */
-.lang-switch { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
-.lang-switch button { border: 0; background: transparent; color: var(--text-2); font: inherit; font-size: 12px; padding: 4px 9px; cursor: pointer; }
-.lang-switch button + button { border-left: 1px solid var(--line); }
-.lang-switch button.active { background: var(--hover); color: var(--text); font-weight: 600; }
-.lang-switch button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* The sign-in card's top row: the mark alone, now that the language switch is gone. */
 .login-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
 
 /* ---------- model catalog, usage and limits ---------- */
