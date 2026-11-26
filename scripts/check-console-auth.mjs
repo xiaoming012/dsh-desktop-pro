@@ -203,6 +203,56 @@ try {
     assert.deepEqual([locked.status, locked.body.error], [429, 'too_many_attempts'], 'the sixth attempt is refused even with the right password')
 
     console.log('[check-console-auth] login OK')
+
+    // ---- changing a password ----
+
+    // `ada` is locked out by the block above; use a separate administrator.
+    await freshDb.run("INSERT INTO users (id, tenant_id, name, email, role, status, department_id, created_at, updated_at) VALUES ($1, $2, $3, $4, 'admin', 'active', NULL, $5, $6)",
+      ['usr_changer', 'fresh', 'Changer', 'changer@fresh.example', Date.now(), Date.now()])
+    await freshDb.run('UPDATE users SET password_hash = $1 WHERE id = $2', [hashPassword('FirstPass1'), 'usr_changer'])
+    const changerLogin = await freshCall('POST', '/admin/api/login', { email: 'changer@fresh.example', password: 'FirstPass1' })
+    assert.equal(changerLogin.status, 200, 'the newly-passworded administrator signs in')
+
+    assert.deepEqual(await (async () => { const r = await freshCall('POST', '/admin/api/change-password', { currentPassword: 'WrongPass1', newPassword: 'SecondPass2' }, changerLogin.cookie); return [r.status, r.body.error] })(),
+      [401, 'invalid_credentials'], 'the wrong current password is refused')
+    assert.deepEqual(await (async () => { const r = await freshCall('POST', '/admin/api/change-password', { currentPassword: 'FirstPass1', newPassword: 'weak' }, changerLogin.cookie); return [r.status, r.body.error] })(),
+      [400, 'weak_password'], 'a weak new password is refused')
+    assert.equal((await freshCall('POST', '/admin/api/change-password', { currentPassword: 'WrongPass1', newPassword: 'SecondPass2' }, '')).status, 401, 'an anonymous change is refused')
+
+    const changed = await freshCall('POST', '/admin/api/change-password', { currentPassword: 'FirstPass1', newPassword: 'SecondPass2' }, changerLogin.cookie)
+    assert.equal(changed.status, 200, 'the change succeeds')
+    assert.equal((await freshCall('GET', '/admin/api/me', undefined, changerLogin.cookie)).status, 401, 'the old session is gone')
+    assert.equal((await freshCall('POST', '/admin/api/login', { email: 'changer@fresh.example', password: 'FirstPass1' })).status, 401, 'the old password no longer works')
+    assert.equal((await freshCall('POST', '/admin/api/login', { email: 'changer@fresh.example', password: 'SecondPass2' })).status, 200, 'the new password works')
+
+    // An auditor holds a console session but is not an administrator.
+    await freshDb.run("INSERT INTO users (id, tenant_id, name, email, role, status, department_id, created_at, updated_at, password_hash) VALUES ($1, $2, $3, $4, 'auditor', 'active', NULL, $5, $6, $7)",
+      ['usr_auditor', 'fresh', 'Auditor', 'auditor@fresh.example', Date.now(), Date.now(), hashPassword('AuditPass1')])
+    const auditorLogin = await freshCall('POST', '/admin/api/login', { email: 'auditor@fresh.example', password: 'AuditPass1' })
+    assert.equal(auditorLogin.status, 200, 'an auditor may sign in')
+    assert.deepEqual(await (async () => { const r = await freshCall('POST', '/admin/api/change-password', { currentPassword: 'AuditPass1', newPassword: 'Another1' }, auditorLogin.cookie); return [r.status, r.body.error] })(),
+      [403, 'read_only'], 'an auditor cannot change a password')
+
+    // First password ever set: no current password required, because there is
+    // nothing to compare against and the person already authenticated.
+    await freshDb.run("INSERT INTO users (id, tenant_id, name, email, role, status, department_id, created_at, updated_at) VALUES ($1, $2, $3, $4, 'admin', 'active', NULL, $5, $6)",
+      ['usr_virgin', 'fresh', 'Virgin', 'virgin@fresh.example', Date.now(), Date.now()])
+    await freshDb.run('UPDATE users SET password_hash = $1 WHERE id = $2', [hashPassword('TempPass1'), 'usr_virgin'])
+    const virginLogin = await freshCall('POST', '/admin/api/login', { email: 'virgin@fresh.example', password: 'TempPass1' })
+    assert.equal(virginLogin.status, 200, 'the temporary password works')
+    await freshDb.run('UPDATE users SET password_hash = NULL WHERE id = $1', ['usr_virgin'])
+    const blank = await freshCall('POST', '/admin/api/change-password', { newPassword: 'FirstEver1' }, virginLogin.cookie)
+    assert.equal(blank.status, 200, 'the first password can be set without a current one')
+    assert.equal((await freshCall('POST', '/admin/api/login', { email: 'virgin@fresh.example', password: 'FirstEver1' })).status, 200, 'the first password works')
+
+    // The bootstrap session has no user row, so it cannot own a password.
+    await freshDb.run('UPDATE tenants SET bootstrap_closed_at = NULL WHERE id = $1', ['fresh'])
+    const bootstrapLogin = await freshCall('POST', '/admin/api/session', { token: 'fresh-bootstrap' })
+    assert.equal(bootstrapLogin.status, 200, 'the bootstrap token still opens a session')
+    assert.deepEqual(await (async () => { const r = await freshCall('POST', '/admin/api/change-password', { newPassword: 'Anything1' }, bootstrapLogin.cookie); return [r.status, r.body.error] })(),
+      [403, 'bootstrap_password_forbidden'], 'the bootstrap session cannot set a password')
+
+    console.log('[check-console-auth] change-password OK')
   } finally {
     await freshApp.close()
     rmSync(freshWork, { recursive: true, force: true })

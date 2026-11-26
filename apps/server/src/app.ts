@@ -347,6 +347,8 @@ export async function createApp(options: AppOptions): Promise<App> {
   const passwordFailures = new Map<string, { count: number; lockedUntil: number }>()
   const PASSWORD_LOCK_AFTER = 5
   const PASSWORD_LOCK_MS = 5 * 60_000
+  /** Entries kept before the oldest is dropped: an unauthenticated attacker must not grow this map without limit. */
+  const PASSWORD_FAILURE_LIMIT = 10_000
 
   function passwordLock(email: string): number {
     const entry = passwordFailures.get(email)
@@ -363,6 +365,14 @@ export async function createApp(options: AppOptions): Promise<App> {
     entry.count += 1
     if (entry.count >= PASSWORD_LOCK_AFTER) entry.lockedUntil = Date.now() + PASSWORD_LOCK_MS
     passwordFailures.set(email, entry)
+    // Oldest first. A determined attacker who floods distinct addresses can push
+    // a locked entry out early; that costs them ten thousand requests per address
+    // they want to free, which is not a cheaper attack than waiting out the lock.
+    while (passwordFailures.size > PASSWORD_FAILURE_LIMIT) {
+      const oldest = passwordFailures.keys().next()
+      if (oldest.done === true) break
+      passwordFailures.delete(oldest.value)
+    }
   }
 
   /** One scrypt run against a throwaway hash, so an unknown address costs the same as a wrong password. */
@@ -447,6 +457,33 @@ export async function createApp(options: AppOptions): Promise<App> {
     const session = await auth.consoleSession(person)
     setCookie(res, CONSOLE_COOKIE, session, { secure: secureCookies, maxAge: config.refreshTokenDays * 86_400 })
     sendJson(res, 200, { ok: true })
+  })
+
+  /**
+   * Change your own password. Administrators only — the `admin()` helper refuses
+   * auditors with `read_only`. A person who never set one may skip the current
+   * password: they already proved who they are, and there is nothing to compare
+   * against. This is how an SSO administrator adopts a password for the first
+   * time.
+   */
+  router.post('/admin/api/change-password', async (ctx) => {
+    const me = await admin(ctx)
+    // The bootstrap session is not a person: it has no row to write a password to.
+    if (me.role === 'bootstrap') throw new HttpError(403, 'bootstrap_password_forbidden', 'Sign in with an administrator account to set a password.')
+    const body = await readJson(ctx.req) as { currentPassword?: unknown; newPassword?: unknown }
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : ''
+    if (passwordProblem(newPassword) !== null) throw new HttpError(400, 'weak_password')
+    const stored = await store.passwordHashOf(me.id)
+    if (stored !== null) {
+      const current = typeof body.currentPassword === 'string' ? body.currentPassword : ''
+      if (!verifyPassword(current, stored)) throw new HttpError(401, 'invalid_credentials')
+    }
+    await store.setPassword(me.id, hashPassword(newPassword))
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'console.password.changed' })
+    // Every other session of this person dies with the old password.
+    await auth.revokeUserSessions(me.id)
+    setCookie(ctx.res, CONSOLE_COOKIE, '', { secure: secureCookies, maxAge: 0 })
+    sendJson(ctx.res, 200, { ok: true })
   })
 
   // ---------- console sign-in ----------
