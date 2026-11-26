@@ -137,7 +137,9 @@ The console accepts two kinds of sign-in: company SSO (configured under the iden
 UPDATE users SET password_hash = NULL WHERE email = 'admin@example.com';
 ```
 
-(`users.email` holds lower-case addresses.) They then sign in through company SSO and use **Change password** in the avatar menu, leaving the current-password field blank. If the deployment has no SSO at all, keep `DSH_BOOTSTRAP_TOKEN` in place: the bootstrap token opens the console and can set a password too.
+(`users.email` holds lower-case addresses.) They then sign in through company SSO and use **Change password** in the avatar menu, leaving the current-password field blank.
+
+If the server has no identity source configured at all (OIDC, Feishu, DingTalk, WeCom), that route is closed: the bootstrap token does not help, because the first administrator's sign-in closes it for good, and a bootstrap session cannot set a password either (the server answers `bootstrap_password_forbidden`). Configure an identity source first and then follow the steps above — doing so before deployment is what keeps this corner from existing.
 
 ## Fields
 
