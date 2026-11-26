@@ -34,3 +34,54 @@ assert.equal(passwordProblem('GoodPass1'), null, 'eight characters with every cl
 assert.equal(passwordProblem('GoodPass1!'), null, 'a symbol is allowed but not required')
 
 console.log('[check-console-auth] password helpers OK')
+
+// ---- fixture ----
+
+const work = mkdtempSync(join(tmpdir(), 'dsh-console-auth-'))
+const config = loadConfig({
+  DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+  DSH_TENANT_ID: 'acme', DSH_TENANT_NAME: 'Acme', DSH_BOOTSTRAP_TOKEN: 'bootstrap-secret',
+  // loadConfig refuses to start with no way to sign in at all; dev login is the
+  // cheapest way to satisfy it when the test is only exercising passwords.
+  DSH_DEV_LOGIN: '1',
+  DSH_GATEWAY: 'none',
+})
+const db = await openDb(process.env.DSH_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite'))
+const app = await createApp({ config, db })
+const base = await app.listen()
+
+/** A console request. Node's fetch sends no Origin, so crossSiteWrite lets it through. */
+async function call(method, path, body, cookie = '') {
+  const response = await fetch(base + path, {
+    method,
+    headers: { ...cookie !== '' && { cookie }, ...body !== undefined && { 'content-type': 'application/json' } },
+    ...body !== undefined && { body: JSON.stringify(body) },
+  })
+  const text = await response.text()
+  return {
+    status: response.status,
+    body: text.startsWith('{') ? JSON.parse(text) : text,
+    cookie: (response.headers.get('set-cookie') ?? '').split(';')[0],
+  }
+}
+
+try {
+  // The fixture is live: `call` gets used by later password assertions too.
+  assert.equal((await call('GET', '/healthz')).status, 200, 'the fixture server answers')
+
+  // ---- the columns exist ----
+
+  // SQLite has no information_schema; on SQLite `prepare` throws before db.all
+  // even returns a promise, so start the chain promise-first to catch it.
+  const columns = await Promise.resolve()
+    .then(async () => db.all('SELECT column_name AS name FROM information_schema.columns WHERE table_name = $1', ['users']))
+    .catch(async () => db.all("SELECT name FROM pragma_table_info('users')"))
+  const names = columns.map(column => column.name)
+  assert.ok(names.includes('password_hash'), 'users has password_hash')
+  assert.ok(names.includes('password_updated_at'), 'users has password_updated_at')
+
+  console.log('[check-console-auth] migration OK')
+} finally {
+  await app.close()
+  rmSync(work, { recursive: true, force: true })
+}

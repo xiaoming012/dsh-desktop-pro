@@ -182,6 +182,15 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       `CREATE INDEX IF NOT EXISTS directory_runs_time ON directory_runs (tenant_id, started_at)`,
     ],
   },
+  {
+    id: 7,
+    statements: [
+      // Console password sign-in. NULL means "never set": SSO users and
+      // directory-synced members stay NULL and keep signing in through the IdP.
+      `ALTER TABLE users ADD COLUMN password_hash TEXT`,
+      `ALTER TABLE users ADD COLUMN password_updated_at BIGINT`,
+    ],
+  },
 ]
 
 export async function migrate(db: Db): Promise<void> {
