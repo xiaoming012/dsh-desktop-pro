@@ -13,3 +13,6 @@ output/playwright/
 .output
 # Local management-server data (pnpm run server)
 /data/
+
+# Visual brainstorming session artefacts
+.superpowers/
