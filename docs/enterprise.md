@@ -122,6 +122,23 @@ The console is at `<DSH_PUBLIC_URL>/console/`: members (CSV import with `/`-sepa
 
 Profiles apply everyone → departments (top down) → person. Settings follow the most specific profile; **denied tools and blocked plugins only accumulate**; the shortest offline grace wins. Disabling a member ends their sessions, revokes their gateway key and devices; online clients learn within seconds (others when they reconnect), remove the organisation's credentials, plugin settings and skills and returns to sign-in, keeping the person's sessions.
 
+### Signing in as an administrator
+
+The console accepts two kinds of sign-in: company SSO (configured under the identity source), and an administrator account with a password. On a fresh deployment, opening `<DSH_PUBLIC_URL>/console/` shows a "create the first administrator" page; fill in a name, e-mail and password to create the first administrator and sign in immediately. That page closes for good afterwards, and the same e-mail and password sign in from then on.
+
+- Passwords need at least 8 characters with upper case, lower case and a digit.
+- Five wrong passwords lock that e-mail address for five minutes.
+- Only administrators and auditors may open the console; only administrators may change a password.
+- "Change password" in the avatar menu asks for the current password. An administrator who arrived through SSO and never set one may leave "current password" blank the first time.
+
+**An administrator forgot the password.** There is no e-mail recovery and no admin-resets-another-admin path. An operator clears the hash in the database and the person sets a new one:
+
+```sql
+UPDATE users SET password_hash = NULL WHERE email = 'admin@example.com';
+```
+
+(`users.email` holds lower-case addresses.) They then sign in through company SSO and use **Change password** in the avatar menu, leaving the current-password field blank. If the deployment has no SSO at all, keep `DSH_BOOTSTRAP_TOKEN` in place: the bootstrap token opens the console and can set a password too.
+
 ## Fields
 
 | Field | Effect |
