@@ -1275,7 +1275,16 @@ Replace the quota draft initialization with:
     : { scopeType: 'member_default', scopeId: null, period: 'month', metric: 'credits', amount: '', action: 'block', fallbackModel: null, ...preset }
 ```
 
-Import `creditInput` from `./format.js`.
+Import `creditInput` and `parseCreditInput` from `./format.js`.
+
+The request must carry the **decimal** amount (`'100'`, `'0.000001'`), never the scaled integer: `saveQuota` passes credits and legacy cost through `parseScaledDecimal`, which multiplies by 1e6 itself. Sending an already-scaled number inflates every quota by 10^6. Use `parseCreditInput` only to validate and to normalise the typed text before putting it back on the wire:
+
+```js
+        const scaled = draft.metric === 'cost' || draft.metric === 'credits'
+        const amount = scaled ? creditInput(parseCreditInput(draft.amount)) : Number(draft.amount)
+        if (!scaled && !(Number.isSafeInteger(amount) && amount > 0)) throw new Error(t('请填写大于 0 的整数上限。'))
+        const body = { scopeType: draft.scopeType, scopeId: draft.scopeId, period: draft.period, metric: draft.metric, amount, action: draft.action, fallbackModel: draft.fallbackModel }
+```
 
 When editing an existing quota, make the metric control actually disabled and explain the immutable rule. Replace the existing metric `field(...)` call with a function that recreates the control on each draw:
 
