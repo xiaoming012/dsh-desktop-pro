@@ -835,7 +835,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.put('/admin/api/catalog/models/:id', async (ctx) => {
     const me = await admin(ctx)
     const saved = await metering.saveModel(ctx.params['id'] ?? '', await readJson(ctx.req) as Record<string, unknown>)
-    await store.audit({ actorType: 'admin', actorId: me.id, action: 'catalog.model.saved', target: saved.id, detail: { upstream: saved.upstreamId, upstreamModel: saved.upstreamModel, prices: saved.prices, enabled: saved.enabled } })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'catalog.model.saved', target: saved.id, detail: { upstream: saved.upstreamId, upstreamModel: saved.upstreamModel, multiplier: saved.multiplier, enabled: saved.enabled } })
     sendJson(ctx.res, 200, saved)
   })
   router.delete('/admin/api/catalog/models/:id', async (ctx) => {

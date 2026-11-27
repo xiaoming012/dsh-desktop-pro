@@ -12,6 +12,7 @@
 
 import type { ServerConfig } from './config.ts'
 import { newId, type Sealer } from './crypto.ts'
+import { parseScaledDecimal } from './decimal.ts'
 import type { Db, Param } from './db.ts'
 import { HttpError } from './http.ts'
 import type { Policy } from './policy.ts'
@@ -133,6 +134,8 @@ export interface CatalogModel {
   upstreamModel: string
   /** Yuan per million tokens. */
   prices: { input: number | null; output: number | null; cacheRead: number | null }
+  /** Scaled by 1e6; null means deliberately unpriced. Legacy prices remain for rollback and legacy quotas. */
+  multiplier: number | null
   contextWindow: number | null
   tags: string[]
   recommended: boolean
@@ -180,7 +183,7 @@ export interface UsageFilter { from: string; to: string; userId?: string; depart
 
 interface ModelRow {
   id: string; name: string; upstream_id: string; upstream_model: string; input_price: number | null; output_price: number | null
-  cache_read_price: number | null; context_window: number | null; tags: string; recommended: number; enabled: number; updated_at: number
+  cache_read_price: number | null; multiplier: number | null; context_window: number | null; tags: string; recommended: number; enabled: number; updated_at: number
 }
 interface QuotaRow {
   id: string; scope_type: Scope; scope_id: string | null; period: Period; metric: Metric; amount: number; action: QuotaAction; fallback_model: string | null; updated_at: number
@@ -201,6 +204,7 @@ function modelFromRow(row: ModelRow): CatalogModel {
   return {
     id: row.id, name: row.name, upstreamId: row.upstream_id, upstreamModel: row.upstream_model,
     prices: { input: toYuan(row.input_price), output: toYuan(row.output_price), cacheRead: toYuan(row.cache_read_price) },
+    multiplier: row.multiplier === null ? null : Number(row.multiplier),
     contextWindow: row.context_window === null ? null : Number(row.context_window), tags,
     recommended: Number(row.recommended) === 1, enabled: Number(row.enabled) === 1, updatedAt: Number(row.updated_at),
   }
@@ -304,19 +308,24 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
     const prices = (input['prices'] ?? {}) as Record<string, unknown>
     const priceOf = (field: 'input' | 'output' | 'cacheRead'): number | null =>
       field in prices ? toMicros(prices[field], 'price') : existing?.prices[field] === null || existing === undefined ? null : Math.round((existing.prices[field] ?? 0) * MILLION)
+    let multiplier = existing === undefined ? MILLION : existing.multiplier
+    if (Object.hasOwn(input, 'multiplier')) {
+      const value = input['multiplier']
+      multiplier = value === null ? null : parseScaledDecimal(value, 1_000_000_000, 'invalid_multiplier')
+    }
     const contextWindow = input['contextWindow'] === undefined ? existing?.contextWindow ?? null
       : input['contextWindow'] === null || input['contextWindow'] === '' ? null : Math.max(0, Math.round(Number(input['contextWindow']) || 0)) || null
     const tags = Array.isArray(input['tags']) ? input['tags'].filter((tag): tag is string => typeof tag === 'string' && tag.length <= 20).slice(0, 8) : existing?.tags ?? []
     const flag = (key: string, fallback: boolean): number => (typeof input[key] === 'boolean' ? (input[key] ? 1 : 0) : fallback ? 1 : 0)
     const now = Date.now()
-    const values: Param[] = [name, upstreamId, upstreamModel, priceOf('input'), priceOf('output'), priceOf('cacheRead'), contextWindow, JSON.stringify(tags),
+    const values: Param[] = [name, upstreamId, upstreamModel, priceOf('input'), priceOf('output'), priceOf('cacheRead'), multiplier, contextWindow, JSON.stringify(tags),
       flag('recommended', existing?.recommended ?? false), flag('enabled', existing?.enabled ?? true), now, tenantId, id]
     if (existing === undefined) {
-      await db.run('INSERT INTO catalog_models (name, upstream_id, upstream_model, input_price, output_price, cache_read_price, context_window, tags, recommended, enabled, updated_at, tenant_id, id, created_at) '
-        + 'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11)', values)
+      await db.run('INSERT INTO catalog_models (name, upstream_id, upstream_model, input_price, output_price, cache_read_price, multiplier, context_window, tags, recommended, enabled, updated_at, tenant_id, id, created_at) '
+        + 'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $12)', values)
     } else {
-      await db.run('UPDATE catalog_models SET name = $1, upstream_id = $2, upstream_model = $3, input_price = $4, output_price = $5, cache_read_price = $6, context_window = $7, '
-        + 'tags = $8, recommended = $9, enabled = $10, updated_at = $11 WHERE tenant_id = $12 AND id = $13', values)
+      await db.run('UPDATE catalog_models SET name = $1, upstream_id = $2, upstream_model = $3, input_price = $4, output_price = $5, cache_read_price = $6, multiplier = $7, context_window = $8, '
+        + 'tags = $9, recommended = $10, enabled = $11, updated_at = $12 WHERE tenant_id = $13 AND id = $14', values)
     }
     const saved = await model(id)
     if (saved === undefined) throw new HttpError(500, 'model_not_saved')

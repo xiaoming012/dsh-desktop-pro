@@ -114,6 +114,19 @@ try {
     assert.equal((await api('PUT', '/admin/api/policy', patch)).status, 400, JSON.stringify(patch))
   }
   assert.equal((await api('GET', '/admin/api/policy')).body.inputCreditsPerMillion, 110_000_000, 'invalid patches do not change the policy')
+
+  const upstream = await api('POST', '/admin/api/catalog/upstreams', { name: 'Local', baseUrl: 'http://127.0.0.1:9999' })
+  assert.equal(upstream.status, 200)
+  const saved = await api('PUT', '/admin/api/catalog/models/deepseek-chat', { name: 'DeepSeek', upstreamId: upstream.body.id, upstreamModel: 'deepseek-chat' })
+  assert.equal(saved.status, 200)
+  assert.equal(saved.body.multiplier, 1_000_000, 'new models default to 1x')
+  assert.equal((await api('PUT', '/admin/api/catalog/models/deepseek-chat', { multiplier: '10' })).body.multiplier, 10_000_000)
+  assert.equal((await api('PUT', '/admin/api/catalog/models/deepseek-chat', { multiplier: '0.5' })).body.multiplier, 500_000)
+  assert.equal((await api('PUT', '/admin/api/catalog/models/deepseek-chat', { multiplier: null })).body.multiplier, null, 'null deliberately disables credit charging')
+  assert.equal((await api('PUT', '/admin/api/catalog/models/deepseek-chat', { enabled: false })).body.multiplier, null, 'an unrelated update preserves multiplier')
+  for (const multiplier of [0, -1, 'abc', '1.0000001', 1_000_000_001]) {
+    assert.equal((await api('PUT', '/admin/api/catalog/models/deepseek-chat', { multiplier })).status, 400, JSON.stringify(multiplier))
+  }
 } finally {
   // Each app closes the pool it was given; the shared `db` is closed separately.
   await app?.close()
