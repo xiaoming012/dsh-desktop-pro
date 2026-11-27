@@ -401,7 +401,7 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
     const clause = where(filter)
     const group = async (column: string) => (await db.all<Record<string, unknown>>('SELECT ' + column + ' AS k, ' + SUMS + ' FROM gateway_requests WHERE ' + clause.sql
       + ' GROUP BY ' + column, clause.params)).map(row => ({ key: row['k'] === null || row['k'] === undefined ? null : String(row['k']), ...sums(row) }))
-      .sort((a, b) => b.costMicros - a.costMicros || b.tokens - a.tokens || b.requests - a.requests)
+      .sort((a, b) => b.creditsMicro - a.creditsMicro || b.costMicros - a.costMicros || b.tokens - a.tokens || b.requests - a.requests)
     const totals = sums(await db.get<Record<string, unknown>>('SELECT ' + SUMS + ' FROM gateway_requests WHERE ' + clause.sql, clause.params))
     const speed = await db.get<{ out: number; ms: number }>("SELECT SUM(output_tokens) AS out, SUM(duration_ms - ttft_ms) AS ms FROM gateway_requests WHERE " + clause.sql
       + " AND status = 'ok' AND stream = 1 AND ttft_ms IS NOT NULL AND duration_ms - ttft_ms >= 1000", clause.params)

@@ -271,6 +271,8 @@ try {
   assert.equal(summary.body.totals.creditsMicro, 7_316_000, 'summary sums the four credited successes (0.236 + 2.36 + 2.36 + 2.36 credits)')
   assert.equal(summary.body.totals.uncredited, 1, 'only the deliberately unpriced success counts as uncredited; failures and refusals do not')
   assert.equal(summary.body.totals.costMicros, 0, 'legacy totals remain numeric and separate')
+  const sorted = (rows) => rows.every((row, index) => index === 0 || rows[index - 1].creditsMicro >= row.creditsMicro)
+  assert.ok(sorted(summary.body.byUser) && sorted(summary.body.byModel) && sorted(summary.body.byClient), 'distribution rows come back sorted by credits')
   const requests = await api('GET', '/admin/api/usage/requests')
   assert.ok(requests.body.some(row => Number(row.credits_micro) === 236_000), 'request rows expose credits_micro')
   assert.ok(requests.body.some(row => row.credits_micro === null && row.status === 'error'), 'failed request rows have null credits')
