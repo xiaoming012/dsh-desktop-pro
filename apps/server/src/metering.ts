@@ -14,6 +14,7 @@ import type { ServerConfig } from './config.ts'
 import { newId, type Sealer } from './crypto.ts'
 import type { Db, Param } from './db.ts'
 import { HttpError } from './http.ts'
+import type { Policy } from './policy.ts'
 
 export const PERIODS = ['minute', '5h', 'day', 'week', 'month'] as const
 export const METRICS = ['tokens', 'cost', 'requests'] as const
@@ -97,6 +98,28 @@ export function costOf(tokens: Tokens, prices: Prices): number | null {
   if (prices.input === null || prices.output === null) return null
   const cacheRead = prices.cacheRead ?? prices.input
   return Math.round((tokens.input * prices.input + tokens.cacheRead * cacheRead + tokens.output * prices.output) / MILLION)
+}
+
+/**
+ * Credits in micro-credits. `multiplier` is scaled by 1e6 and NULL means
+ * deliberately unpriced. Tokens.input is already non-cached input.
+ * All intermediate arithmetic is bigint; rounding happens once at the end.
+ */
+export function creditOf(tokens: Tokens, policy: Policy, multiplier: number | null): number | null {
+  if (multiplier === null) return null
+  const counts = [tokens.input, tokens.cacheRead, tokens.output]
+  const rates = [policy.inputCreditsPerMillion, policy.cachedCreditsPerMillion, policy.outputCreditsPerMillion]
+  if (![...counts, ...rates, multiplier].every(Number.isSafeInteger)) throw new RangeError('credit_amount_out_of_range')
+  if (counts.some(value => value < 0) || rates.some(value => value <= 0) || multiplier <= 0) throw new RangeError('invalid_credit_input')
+  const numerator = BigInt(tokens.input) * BigInt(policy.inputCreditsPerMillion)
+    + BigInt(tokens.cacheRead) * BigInt(policy.cachedCreditsPerMillion)
+    + BigInt(tokens.output) * BigInt(policy.outputCreditsPerMillion)
+  const scaled = numerator * BigInt(multiplier)
+  const denominator = 1_000_000n * 1_000_000n
+  let result = scaled / denominator
+  if ((scaled % denominator) * 2n >= denominator) result += 1n
+  if (result > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError('credit_amount_out_of_range')
+  return Number(result)
 }
 
 // ---------- shapes ----------
