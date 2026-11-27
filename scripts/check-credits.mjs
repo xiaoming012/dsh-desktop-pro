@@ -91,7 +91,7 @@ try {
   app = await createApp({ config: loadConfig({
     DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
     DSH_TENANT_ID: 'policy-test', DSH_TENANT_NAME: 'Policy test', DSH_DEV_LOGIN: '1', DSH_BOOTSTRAP_TOKEN: 'bootstrap-secret', DSH_GATEWAY: 'none',
-  }), db })
+  }), db: await openDb(databaseUrl) })
   const base = await app.listen()
   const login = await fetch(base + '/admin/api/session', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: 'bootstrap-secret' }),
@@ -115,9 +115,9 @@ try {
   }
   assert.equal((await api('GET', '/admin/api/policy')).body.inputCreditsPerMillion, 110_000_000, 'invalid patches do not change the policy')
 } finally {
-  // `app.close()` ends the pool of the db it was given; ending it twice rejects.
-  if (app === undefined) await db.close()
-  else await app.close()
+  // Each app closes the pool it was given; the shared `db` is closed separately.
+  await app?.close()
+  await db.close()
 }
 console.log('✓ migration 8 and tenant-scoped policy persistence')
 
