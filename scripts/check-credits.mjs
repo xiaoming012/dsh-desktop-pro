@@ -31,4 +31,11 @@ assert.equal(creditOf({ input: 1, cacheRead: 0, output: 0, reasoning: 0 }, polic
 assert.throws(() => creditOf({ input: -1, cacheRead: 0, output: 0, reasoning: 0 }, policy, 1_000_000), RangeError)
 assert.throws(() => creditOf({ input: Number.MAX_SAFE_INTEGER + 1, cacheRead: 0, output: 0, reasoning: 0 }, policy, 1_000_000), RangeError)
 
+// Half-up rounding: input rate 1 micro-credit per million tokens makes the
+// remainder observable. 500000 tokens -> exactly half a micro-credit -> 1.
+const fractional = { inputCreditsPerMillion: 1, cachedCreditsPerMillion: 1, outputCreditsPerMillion: 1, updatedAt: 0 }
+assert.equal(creditOf({ input: 500_000, cacheRead: 0, output: 0, reasoning: 0 }, fractional, 1_000_000), 1, 'an exact half rounds up')
+assert.equal(creditOf({ input: 499_999, cacheRead: 0, output: 0, reasoning: 0 }, fractional, 1_000_000), 0, 'just below half rounds down')
+assert.equal(creditOf({ input: 500_001, cacheRead: 0, output: 0, reasoning: 0 }, fractional, 1_000_000), 1, 'just above half rounds up')
+
 console.log('✓ scaled decimal parsing is exact and bounded')
