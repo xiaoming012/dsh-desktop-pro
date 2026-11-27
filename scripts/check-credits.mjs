@@ -1,5 +1,6 @@
 /** Credit model contract. Integration sections require an empty PostgreSQL database named dsh_test_*. */
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import { parseScaledDecimal } from '../apps/server/src/decimal.ts'
 
 assert.equal(parseScaledDecimal('100', 1_000_000_000_000), 100_000_000, '100 credits become 100000000 micro-credits')
@@ -40,7 +41,7 @@ assert.equal(creditOf({ input: 500_001, cacheRead: 0, output: 0, reasoning: 0 },
 
 import { openDb } from '../apps/server/src/db.ts'
 import { migrate } from '../apps/server/src/migrations.ts'
-import { createSealer } from '../apps/server/src/crypto.ts'
+import { createSealer, sha256 } from '../apps/server/src/crypto.ts'
 import { createStore } from '../apps/server/src/store.ts'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
@@ -54,6 +55,10 @@ if (!parsedDatabase.pathname.startsWith('/dsh_test_')) throw new Error('The cont
 
 const db = await openDb(databaseUrl)
 let app
+let gatewayApp
+let upstreamServer
+let failUpstream = false
+let billingRenamed = false
 try {
   // The guard above proves this is a throwaway database; reset it so repeated
   // runs and leftover state never change the fixed expectations below.
@@ -145,8 +150,104 @@ try {
   assert.equal(legacyQuota.status, 400)
   assert.equal(legacyQuota.body.error, 'legacy_metric')
   assert.equal((await api('DELETE', '/admin/api/quotas/' + creditQuota.body.id)).status, 200, 'remove the test block before the gateway accounting fixture')
+
+  // ---- credits on the wire: successful requests only, the serving model's
+  // multiplier, fallback counted on the fallback model, and accounting
+  // failures failing closed through the same counter as failed writes ----
+  upstreamServer = createServer((req, res) => {
+    let text = ''
+    req.on('data', chunk => { text += chunk })
+    req.on('end', () => {
+      const body = JSON.parse(text)
+      const usage = { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 800 }, completion_tokens: 500 }
+      res.writeHead(failUpstream ? 500 : 200, { 'content-type': 'application/json' })
+      failUpstream = false
+      res.end(JSON.stringify({ model: body.model, usage }))
+    })
+  })
+  await new Promise(resolve => upstreamServer.listen(0, '127.0.0.1', resolve))
+  const upstreamAddress = upstreamServer.address()
+  if (typeof upstreamAddress !== 'object' || upstreamAddress === null) throw new Error('upstream has no port')
+
+  gatewayApp = await createApp({ config: loadConfig({
+    DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+    DSH_TENANT_ID: 'policy-test', DSH_TENANT_NAME: 'Policy test', DSH_DEV_LOGIN: '1', DSH_GATEWAY: 'direct',
+    DSH_UPSTREAM_URL: 'http://127.0.0.1:' + String(upstreamAddress.port), DSH_UPSTREAM_KEY: 'test-upstream-key',
+  }), db: await openDb(databaseUrl) })
+  const gatewayBase = await gatewayApp.listen()
+  // Task 4 changed the input rate to 110 credits; restore the documented default
+  // before using the fixed arithmetic expectations below.
+  await store.updatePolicy({ inputCreditsPerMillion: 100_000_000 })
+
+  const person = await store.createUser({ name: 'Credit User', email: 'credit@example.test' })
+  const now = Date.now()
+  await db.run('INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, client_version, status, created_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)',
+    ['device-credit', 'policy-test', person.id, 'test-public-key', 'linux', 'x64', 'credit-host', '1.0.0', 'active', now, now])
+  const personalKey = 'sk-dsh-credit-test'
+  await db.run('INSERT INTO proxy_keys (key_hash, tenant_id, user_id, created_at, device_id) VALUES ($1, $2, $3, $4, $5)',
+    [sha256(personalKey), 'policy-test', person.id, now, 'device-credit'])
+  for (const [id, multiplier, upstreamModel] of [['credited-chat', 1_000_000, 'credited-chat'], ['fallback-chat', 10_000_000, 'fallback-chat']]) {
+    await db.run('INSERT INTO catalog_models (tenant_id, id, name, upstream_id, upstream_model, input_price, output_price, cache_read_price, multiplier, context_window, tags, recommended, enabled, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, NULL, NULL, NULL, $6, NULL, $7, 0, 1, $8, $8)',
+      ['policy-test', id, id, 'default', upstreamModel, multiplier, '[]', now])
+  }
+  const spec = { models: { providers: { company: { api: 'openai-completions', baseURL: 'http://gateway.test/llm/v1', credential: 'DSH_ORG_GATEWAY_KEY', models: [{ id: 'credited-chat' }, { id: 'fallback-chat' }] } } } }
+  await db.run('INSERT INTO profiles (id, tenant_id, name, description, current_version, created_at, updated_at) VALUES ($1, $2, $3, NULL, 1, $4, $4)', ['profile-credit', 'policy-test', 'Credit profile', now])
+  await db.run('INSERT INTO profile_versions (tenant_id, profile_id, version, spec, note, created_by, created_at) VALUES ($1, $2, 1, $3, NULL, NULL, $4)', ['policy-test', 'profile-credit', JSON.stringify(spec), now])
+  await db.run('INSERT INTO profile_bindings (id, tenant_id, profile_id, target_type, target_id, priority, created_at) VALUES ($1, $2, $3, $4, $5, 0, $6)', ['binding-credit', 'policy-test', 'profile-credit', 'tenant', 'policy-test', now])
+
+  async function callModel(model = 'credited-chat') {
+    const response = await fetch(gatewayBase + '/llm/v1/chat/completions', {
+      method: 'POST', headers: { authorization: 'Bearer ' + personalKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: 'test' }] }),
+    })
+    // The gateway records a request before it ends the response, not before it
+    // sends the headers: read to the end, or the row below races the record.
+    await response.text()
+    return response
+  }
+  const latestRow = async () => db.get('SELECT model, status, fallback_from, credits_micro, cost_micros FROM gateway_requests WHERE tenant_id = $1 ORDER BY started_at DESC, id DESC LIMIT 1', ['policy-test'])
+
+  assert.equal((await callModel()).status, 200)
+  const first = await latestRow()
+  assert.equal(Number(first.credits_micro), 236_000, 'successful cached usage is charged once')
+  assert.equal(first.cost_micros, null, 'no legacy prices means no legacy cost')
+
+  await db.run('UPDATE catalog_models SET multiplier = NULL WHERE tenant_id = $1 AND id = $2', ['policy-test', 'credited-chat'])
+  assert.equal((await callModel()).status, 200)
+  assert.equal((await latestRow()).credits_micro, null, 'a null multiplier stays unpriced')
+
+  await db.run('UPDATE catalog_models SET multiplier = $1 WHERE tenant_id = $2 AND id = $3', [10_000_000, 'policy-test', 'credited-chat'])
+  assert.equal((await callModel()).status, 200)
+  assert.equal(Number((await latestRow()).credits_micro), 2_360_000, '10x uses the selected model multiplier')
+
+  failUpstream = true
+  assert.equal((await callModel()).status, 500)
+  const failed = await latestRow()
+  assert.equal(failed.credits_micro, null, 'a failed response never earns credits')
+  assert.equal(failed.status, 'error')
+
+  await db.run('INSERT INTO quotas (id, tenant_id, scope_type, scope_id, period, metric, amount, action, fallback_model, created_at, updated_at) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $9)',
+    ['quota-fallback', 'policy-test', 'member_default', 'day', 'credits', 1, 'fallback', 'fallback-chat', now])
+  assert.equal((await callModel('credited-chat')).status, 200)
+  const fallbackRow = await latestRow()
+  assert.equal(fallbackRow.model, 'fallback-chat')
+  assert.equal(fallbackRow.fallback_from, 'credited-chat')
+  assert.equal(Number(fallbackRow.credits_micro), 2_360_000, 'fallback uses the fallback model multiplier')
+  await db.run('DELETE FROM quotas WHERE tenant_id = $1 AND id = $2', ['policy-test', 'quota-fallback'])
+
+  // Policy failures share the same fail-closed counter as failed writes.
+  await db.run('ALTER TABLE billing_policy RENAME TO billing_policy_offline')
+  billingRenamed = true
+  for (let index = 0; index < 3; index += 1) assert.equal((await callModel()).status, 200, 'the request still runs while its accounting fails')
+  assert.equal((await callModel()).status, 503, 'the next request is refused after three accounting failures')
+  await db.run('ALTER TABLE billing_policy_offline RENAME TO billing_policy')
+  billingRenamed = false
+  assert.equal((await callModel()).status, 200, 'accounting recovers once the policy is readable again')
 } finally {
   // Each app closes the pool it was given; the shared `db` is closed separately.
+  if (upstreamServer !== undefined) await new Promise(resolve => upstreamServer.close(resolve))
+  if (billingRenamed) await db.run('ALTER TABLE billing_policy_offline RENAME TO billing_policy')
+  await gatewayApp?.close()
   await app?.close()
   await db.close()
 }

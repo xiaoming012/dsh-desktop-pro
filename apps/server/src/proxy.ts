@@ -27,7 +27,7 @@ import { mergeProfiles } from '@dsh-desktop-pro/protocol'
 import type { ServerConfig } from './config.ts'
 import { sha256 } from './crypto.ts'
 import { bearer, readText, type Context, type Router } from './http.ts'
-import { costOf, localDay, tokensFrom, type Metering, type RequestRecord } from './metering.ts'
+import { costOf, creditOf, localDay, tokensFrom, type Metering, type RequestRecord } from './metering.ts'
 import type { Store, User } from './store.ts'
 
 export const PROXY_PREFIX = '/llm/v1'
@@ -72,9 +72,12 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
   /** Requests in a row whose record could not be written. */
   let unrecorded = 0
   const UNRECORDED_LIMIT = 3
-  const recorded = async (entry: RequestRecord): Promise<boolean> => {
+  type ChargeFields = Pick<RequestRecord, 'costMicros' | 'creditsMicro'>
+  type RecordWithoutCharges = Omit<RequestRecord, 'costMicros' | 'creditsMicro'>
+  const recordPrepared = async (entry: RecordWithoutCharges, prepare: () => ChargeFields | Promise<ChargeFields>): Promise<boolean> => {
     try {
-      await metering.record(entry)
+      const charges = await prepare()
+      await metering.record({ ...entry, ...charges })
       unrecorded = 0
       return true
     } catch (error) {
@@ -83,6 +86,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       return false
     }
   }
+  const recorded = async (entry: RequestRecord): Promise<boolean> => recordPrepared(entry, () => ({ costMicros: entry.costMicros, creditsMicro: entry.creditsMicro ?? null }))
 
   /** Models the person's profiles route through this gateway, read at request time. */
   async function allowedModels(found: User): Promise<string[]> {
@@ -167,7 +171,11 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       const verdict = await metering.check(found)
       if (verdict.kind === 'blocked') {
         const quota = verdict.quota
-        const what = quota.metric === 'cost' ? (quota.amount / 1_000_000).toFixed(2) + ' yuan' : String(quota.amount) + (quota.metric === 'tokens' ? ' tokens' : ' requests')
+        const what = quota.metric === 'cost'
+          ? (quota.amount / 1_000_000).toFixed(2) + ' yuan'
+          : quota.metric === 'credits'
+            ? (quota.amount / 1_000_000).toFixed(6).replace(/\.?0+$/, '') + ' credits'
+            : String(quota.amount) + (quota.metric === 'tokens' ? ' tokens' : ' requests')
         const reset = verdict.reset === null ? '' : '; it resets at ' + new Date(verdict.reset).toISOString()
         const retry = verdict.reset === null ? 300 : Math.max(1, Math.ceil((verdict.reset - Date.now()) / 1000))
         await refuse(429, 'quota_exceeded', 'Your organisation\'s limit of ' + what + ' ' + (PERIOD_TEXT[quota.period] ?? quota.period) + ' is used up' + reset, { 'retry-after': String(retry) })
@@ -228,14 +236,23 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       const reply = readReply(tail, type)
       const tokens = tokensFrom(reply.usage)
       const ok = upstream.ok && !cut
-      await recorded({
-        ...record, status: ok ? 'ok' : 'error', httpStatus: upstream.status, error: ok ? null : cut ? 'stream_interrupted' : reply.error ?? 'upstream_' + String(upstream.status),
-        servedModel: reply.model ?? null, stopReason: reply.stop ?? null, tokens, costMicros: entry === undefined ? null : costOf(tokens, {
+      await recordPrepared({
+        ...record, status: ok ? 'ok' : 'error', httpStatus: upstream.status,
+        error: ok ? null : cut ? 'stream_interrupted' : reply.error ?? 'upstream_' + String(upstream.status),
+        servedModel: reply.model ?? null, stopReason: reply.stop ?? null, tokens,
+        ttftMs: stream ? ttftMs : null, durationMs: Date.now() - startedAt,
+      }, async () => {
+        // Credits only for a successful request. Policy and calculation run here so
+        // their failures share the same fail-closed counter as a failed write.
+        const policy = ok && entry !== undefined ? await store.policy() : null
+        const creditsMicro = ok && entry !== undefined && policy !== null ? creditOf(tokens, policy, entry.multiplier) : null
+        // Legacy cost is unchanged, including on failed requests.
+        const costMicros = entry === undefined ? null : costOf(tokens, {
           input: entry.prices.input === null ? null : Math.round(entry.prices.input * 1_000_000),
           output: entry.prices.output === null ? null : Math.round(entry.prices.output * 1_000_000),
           cacheRead: entry.prices.cacheRead === null ? null : Math.round(entry.prices.cacheRead * 1_000_000),
-        }),
-        ttftMs: stream ? ttftMs : null, durationMs: Date.now() - startedAt,
+        })
+        return { costMicros, creditsMicro }
       })
       if (ok) await countDaily(found.id, tokens.input + tokens.cacheRead, tokens.output).catch(() => undefined)
       // Ended only after the request is recorded, so the next request already sees it against the limits.
