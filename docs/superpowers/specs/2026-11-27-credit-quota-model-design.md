@@ -184,13 +184,21 @@ export const DEFAULT_POLICY_RATES = {
 
 ### 5.2 Token 口径
 
-`prompt_tokens`/`input_tokens` 包含缓存命中部分，因此计费输入为：
+直接复用现有 `Tokens` 合约，不改变字段含义：
+
+- `tokens.input` 已经是**未命中缓存的输入 Token**，不是总输入。
+- `tokens.cacheRead` 是缓存命中部分。
+- `tokens.output` 是输出 Token。
+
+`tokensFrom()` 继续作为唯一的原始 usage 解析入口（`apps/server/src/metering.ts:74-91`），现有 `check-gateway.mjs` 已锁定该行为。因此积分公式为：
 
 ```text
-billableInput = tokens.input - tokens.cacheRead
+credits = tokens.input × Input + tokens.cacheRead × Cached + tokens.output × Output
 ```
 
-不得重复计算缓存 Token。若 `cacheRead > input` 或任何 Token 数为负数/非安全整数，视为无效上游用量并抛出 `RangeError`，记账失败按现有机制处理。
+**不得再次减去 cacheRead。** 例如上游总输入 1000、其中缓存 800 时，现有对象是 `{ input: 200, cacheRead: 800, output: 500, reasoning: 0 }`，计算结果才是 0.236 积分。
+
+原始 usage 的非法值沿用 `tokensFrom()` 现有归零、取整和缓存上限处理，不在 `creditOf` 另造一套原始响应校验。`creditOf` 只对已经规范化的 `Tokens` 做防御性检查：三个计数必须是非负安全整数。若未来要拒绝而非清洗非法上游用量，必须单独修改 `tokensFrom()` 的合约并同步现有 costOf 与测试，不属于本期改造。
 
 ### 5.3 积分计算
 
@@ -218,9 +226,7 @@ export function creditOf(
   if (counts.some(value => value < 0) || rates.some(value => value <= 0) || multiplier <= 0) {
     throw new RangeError('invalid_credit_input')
   }
-  if (tokens.cacheRead > tokens.input) throw new RangeError('invalid_token_usage')
-
-  const input = BigInt(tokens.input - tokens.cacheRead)
+  const input = BigInt(tokens.input)
   const cached = BigInt(tokens.cacheRead)
   const output = BigInt(tokens.output)
   const numerator =
@@ -248,29 +254,27 @@ export function creditOf(
 
 ### 5.4 记账调用（修正）
 
-在 `apps/server/src/proxy.ts` 中复用已选中的 `entry`，不新增 `store.model()`：
+在 `apps/server/src/proxy.ts` 中复用已选中的 `entry`，不新增 `store.model()`。现有 `recorded()` 增加一个可选的异步 prepare 回调；回调和 `metering.record()` 必须位于**同一个 try/catch** 内：
 
 ```ts
-const policy = await store.policy()
-const creditsMicro = entry === undefined
-  ? null
-  : creditOf(tokens, policy, entry.multiplier)
+await recorded({ ...record, tokens }, async () => {
+  // 只有成功的请求写积分。上游错误、流中断和拒绝行均为 NULL。
+  const policy = ok && entry !== undefined ? await store.policy() : null
+  const creditsMicro = ok && entry !== undefined && policy !== null
+    ? creditOf(tokens, policy, entry.multiplier)
+    : null
 
-// 旧费用字段只在旧价格仍存在时计算，供旧费用额度继续使用。
-const costMicros = entry === undefined ? null : costOf(tokens, {
-  input: entry.prices.input === null ? null : Math.round(entry.prices.input * 1_000_000),
-  output: entry.prices.output === null ? null : Math.round(entry.prices.output * 1_000_000),
-  cacheRead: entry.prices.cacheRead === null ? null : Math.round(entry.prices.cacheRead * 1_000_000),
-})
-
-await recorded({
-  ...record,
-  tokens,
-  costMicros,
-  creditsMicro,
-  // 其余现有字段保持不变
+  // 旧费用维持当前行为，包括现有错误行的记账语义，不随积分规则改变。
+  const costMicros = entry === undefined ? null : costOf(tokens, {
+    input: entry.prices.input === null ? null : Math.round(entry.prices.input * 1_000_000),
+    output: entry.prices.output === null ? null : Math.round(entry.prices.output * 1_000_000),
+    cacheRead: entry.prices.cacheRead === null ? null : Math.round(entry.prices.cacheRead * 1_000_000),
+  })
+  return { costMicros, creditsMicro }
 })
 ```
+
+`recorded()` 的责任扩展为：执行 prepare → 写请求记录 → 成功后清零 `unrecorded`。Policy 读取失败、积分计算失败或写入失败都在同一 catch 中记录日志并递增 `unrecorded`，连续 3 次后沿用现有 503 `metering_unavailable` 停止转发。不得在 prepare 外层再包一个会吞掉异常的调用。
 
 旧价格到微元的转换沿用当前 proxy 中的内联逻辑，不新增转换helper；不得把旧价格换算成积分。
 
@@ -323,7 +327,27 @@ if (metric === 'credits') {
 
 额度的周期、范围、80% 预警、阻断和 fallback 规则不变。
 
-### 6.3 429 错误文案
+### 6.3 额度创建与编辑的单位规则
+
+**metric 不可变。** 已有额度的 PATCH 不允许修改 metric；任何不同值都返回 `400 metric_immutable`。需要换指标时必须删除旧额度并新建，不能在 cost 与 credits 之间复用原 amount。其他指标改为 cost 也按 `legacy_metric` 处理。
+
+`saveQuota` 的入库规则：
+
+| metric | 外部输入 | 数据库存储 |
+|---|---|---|
+| `credits` | 十进制积分，最多 6 位小数 | 微积分整数，乘以 1e6 |
+| `cost`（仅旧额度编辑） | 十进制元，最多 6 位小数 | 微元整数，乘以 1e6 |
+| `tokens` / `requests` | 正整数 | 原整数，不缩放 |
+
+实现要求：
+
+- credits 和旧 cost 共用同一个十进制解析器，禁止直接依赖二进制浮点乘法。
+- 输入可以是十进制字符串；为兼容现有客户端也可接收有限 number，但必须先转为十进制文本再校验。
+- 负数、0、NaN、Infinity、超过 6 位小数和缩放后超出 `Number.MAX_SAFE_INTEGER` 的值均返回 `400 invalid_amount`。
+- 数据库读出的微积分/微元是安全整数；前端编辑时反向除以 1e6，并按十进制格式化，不能用 `toFixed` 后再隐式转回造成双精度误差。
+- 新建积分额度的测试必须断言“输入 100 积分 → `amount=100000000`”，并覆盖小数与 PATCH 不改单位的情况。
+
+### 6.4 429 错误文案
 
 `apps/server/src/proxy.ts` 必须分别处理：
 
@@ -333,7 +357,7 @@ if (metric === 'credits') {
 
 新增回归测试，确保积分额度不会被误报为 requests，且显示值不是未除以 1e6 的微积分整数。
 
-### 6.4 CSV 导出
+### 6.5 CSV 导出
 
 服务端 `GET /admin/api/usage/export` 同步修改：
 
@@ -444,11 +468,13 @@ PUT 接受以下可选字段，且至少提交一个：
 
 ### 9.1 计算与记账
 
+- 用 `tokensFrom({ prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 800 }, ... })` 断言得到 `input=200`、`cacheRead=800`，再断言积分为 236000 微积分；不得把 input 再减一次。
 - 1 倍、10 倍、0.5 倍、小数精度与四舍五入边界。
-- 缓存 Token 不重复计费；`cacheRead=input`、零 Token、非法 Token、超大结果。
-- 未登记模型、multiplier=NULL、模型禁用、请求失败、流中断。
+- 缓存 Token 不重复计费；零 Token、原始非法 usage 的现有清洗行为、非安全整数和超大结果。
+- 未登记模型、multiplier=NULL、模型禁用、请求失败、流中断；错误/中断行的 `credits_micro` 必须为 NULL，旧 cost 行为独立保持。
 - fallback 后使用实际服务模型倍率。
 - 双写时旧费用值保持原计算结果，新积分值独立正确。
+- Policy 读取失败、creditOf 失败和 record 写入失败都经过同一记账 catch，逐一断言 `unrecorded` 递增，连续第三次后下一请求返回 503。
 
 ### 9.2 迁移与历史数据
 
@@ -457,13 +483,17 @@ PUT 接受以下可选字段，且至少提交一个：
 - 旧 `cost_micros` 和旧额度 `amount` 完全不变。
 - 积分合计不包含升级前的行；新积分额度从 0 开始。
 - 旧费用额度仍按原语义聚合和阻断。
-- migration 重复启动保持幂等；回滚演练后旧应用可读旧费用数据。
+- migration 重复启动保持幂等；应用回滚保留 additive schema 和积分历史，再次升级不重复执行 v8。
+- 应用回滚前导出并删除新版 credits 额度，旧应用不会把 credits 误读为 requests；重新升级后可恢复配置。
 
 ### 9.3 额度与 API
 
 - 积分额度阻断和 fallback，断言 429 的数值、单位和错误类型。
 - 旧费用额度仍显示元，不会落入 requests 分支。
 - 新建 cost 额度返回 `legacy_metric`；已有 cost 额度可修改/删除。
+- PATCH 修改任何已有额度的 metric 都返回 `metric_immutable`，特别是 cost↔credits；删除后新建是唯一换指标路径。
+- 新建/编辑 credits 额度执行十进制安全缩放：100 积分存为 100000000，0.000001 积分存为 1；覆盖非整数、超精度、0、负数和超安全整数。
+- tokens/requests 保持整数且不缩放。
 - Policy 默认值、部分更新、每字段上下界、非整数、未知字段、空对象、租户隔离和审计员只读。
 - CSV 同时包含 `credits` 和 `legacy_cost_yuan`，NULL 与数值格式正确。
 
@@ -492,14 +522,16 @@ PUT 接受以下可选字段，且至少提交一个：
 
 ### 10.3 回滚
 
-```sql
-ALTER TABLE gateway_requests DROP COLUMN IF EXISTS credits_micro;
-ALTER TABLE catalog_models DROP CONSTRAINT IF EXISTS catalog_models_multiplier_check;
-ALTER TABLE catalog_models DROP COLUMN IF EXISTS multiplier;
-DROP TABLE IF EXISTS billing_policy;
-```
+**正常回滚只回滚应用镜像，不回滚数据库结构。** v8 全是 additive schema，旧应用可忽略新增表和列：
 
-旧 `cost_micros` 和旧费用额度始终未改，因此旧应用回滚后仍能读取。回滚期间只写入过积分的模型会失去新版倍率配置，这是已记录的功能性回滚结果，不影响旧价格数据。
+- 保留 `billing_policy`、`catalog_models.multiplier`、`gateway_requests.credits_micro`。
+- 保留 `schema_migrations` 中 id=8 的记录；再次启动新版不会重复执行，也不会因列已删除而跳过 v8。
+- 不删除任何积分请求历史，回滚后再次升级仍能读取同一份数据。
+- 旧 `cost_micros`、旧费用额度和旧价格字段均保持原样。
+
+**先处理新版额度配置**：旧应用不认识 `metric='credits'`，会错误落入 requests 分支。因此应用回滚前必须导出全部 credits 额度配置，再从 quotas 中删除这些新额度；重新升级后按导出恢复。旧 cost/tokens/requests 额度不动。该配置导出/删除/恢复步骤必须写入运维 runbook 并测试。
+
+不支持随手执行 `DROP COLUMN` / `DROP TABLE` 的物理回滚。若合规要求必须物理移除，需另行制定停机方案：完整备份、导出积分历史和 Policy/倍率/积分额度、删除结构、删除 id=8 迁移标记、再次升级后恢复数据。本期不提供该破坏性路径作为默认操作。
 
 ## 11. 向后兼容与限制
 
@@ -553,3 +585,9 @@ DROP TABLE IF EXISTS billing_policy;
 | Minor-9 | 删除无消费者的 root_credits、cycle、enabled 配置 |
 | Suggestion-10 | 本期只做中文控制台文案 |
 | 行尾空格 | 本文档写入后必须通过 `git diff --check` |
+| 二次复核：Token 口径 | 保持 `Tokens.input` 为非缓存输入；不再扣减或比较缓存；原始 usage 清洗仍归 tokensFrom |
+| 二次复核：运行期单位重解释 | 所有已有额度 metric 不可变；cost 与 credits 不可通过 PATCH 互换 |
+| 二次复核：额度入库缩放 | credits 与旧 cost 均明确按 1e6 十进制安全缩放，含编辑反向格式化与边界测试 |
+| 二次复核：失败请求积分 | 只有 ok 请求计算并写 credits_micro；旧 cost 的错误行行为不变 |
+| 二次复核：异常失败闭环 | Policy 读取、creditOf 和 record 写入纳入同一记账 catch 与 unrecorded 机制 |
+| 二次复核：回滚数据安全 | 默认仅回滚应用、保留 additive schema；先导出/删除新版 credits 额度，禁止默认 DROP 积分历史 |
