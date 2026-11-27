@@ -153,13 +153,15 @@ dsh-desktop-pro 的模型计费目前基于**金额**（元）：
 | 字段 | 类型 | 默认值 | 含义 |
 |---|---|---|---|
 | `tenant_id` | TEXT | PK | 租户隔离 |
-| `input_credits_per_million` | BIGINT | 100000000 | 输入 100 积分/百万 Token |
-| `cached_credits_per_million` | BIGINT | 20000000 | 缓存 20 积分/百万 Token |
-| `output_credits_per_million` | BIGINT | 400000000 | 输出 400 积分/百万 Token |
-| `root_credits` | BIGINT | 10000000000 | 每周发放 10000 积分 |
+| `input_credits_per_million` | BIGINT | 100000000 | 输入 100 积分/百万 Token（scale=1e6） |
+| `cached_credits_per_million` | BIGINT | 20000000 | 缓存 20 积分/百万 Token（scale=1e6） |
+| `output_credits_per_million` | BIGINT | 400000000 | 输出 400 积分/百万 Token（scale=1e6） |
+| `root_credits` | BIGINT | 10000000000 | 每周发放 10000 积分（scale=1e6） |
 | `cycle` | TEXT | 'weekly' | 发放周期 |
-| `enabled` | INTEGER | 1 | 是否启用计费 |
-| `updated_at` | BIGINT | now | 更新时间 |
+| `enabled` | INTEGER | 1 | 是否启用计费（1=启用，0=禁用） |
+| `updated_at` | BIGINT | now | 更新时间（Unix 毫秒时间戳） |
+
+**注意**：所有积分相关字段都用 BIGINT 存微积分（scale=1e6），避免浮点误差。例如 100 积分存为 100000000。
 
 **`catalog_models.multiplier`**：
 
@@ -218,6 +220,7 @@ export function creditOf(
 **示例**：
 - DeepSeek Chat（multiplier=1.0）：1000 input + 500 output → (1000×100 + 500×400)/1e6 × 1.0 = **0.3 积分**
 - GPT-4（multiplier=10.0）：同样用量 → **3 积分**
+- 缓存命中示例：1000 input（含 800 cached）+ 500 output → (200×100 + 800×20 + 500×400)/1e6 × multiplier = **0.236 积分 × multiplier**
 
 ### 5.2 Policy 数据结构
 
@@ -261,7 +264,7 @@ export interface CatalogModel {
 }
 ```
 
-**移除**：`prices: { input, output, cacheRead }` 字段。
+**移除**：`prices: { input, output, cacheRead }` 字段。所有模型的价格现在由全局 Policy + multiplier 共同决定。
 
 ### 5.4 额度指标改名
 
@@ -503,6 +506,7 @@ ALTER TABLE catalog_models DROP COLUMN multiplier;
 | 倍率变更 | 修改模型倍率不影响历史记录（已记账的积分不变） |
 | 精度 | 6 位小数（scale=1e6），与现有 cost_micros 一致 |
 | 数据库 | 只支持 PostgreSQL，不支持 SQLite |
+| 超额阻断 | 接受轻微超支（并发请求可能让实际用量略超额度，文档已知限制） |
 
 ## 12. 改动清单
 
