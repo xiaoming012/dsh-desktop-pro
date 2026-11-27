@@ -415,6 +415,8 @@ const api = async (method, path, body) => {
 Inside the existing `try`, after the tenant-isolation assertion, add:
 
 ```js
+  // Task 3 changed the input rate; start from a known baseline.
+  await store.updatePolicy({ inputCreditsPerMillion: 100_000_000 })
   assert.equal((await api('GET', '/admin/api/policy')).body.inputCreditsPerMillion, 100_000_000)
   assert.deepEqual(await (async () => { const r = await api('PUT', '/admin/api/policy', { inputCreditsPerMillion: 110_000_000 }); return [r.status, r.body.inputCreditsPerMillion] })(), [200, 110_000_000])
   for (const patch of [{}, { unknown: 1 }, { inputCreditsPerMillion: 0 }, { inputCreditsPerMillion: -1 }, { inputCreditsPerMillion: 1.5 }, { inputCreditsPerMillion: Number.MAX_SAFE_INTEGER + 1 }, { cachedCreditsPerMillion: '20' }, { outputCreditsPerMillion: null }]) {
