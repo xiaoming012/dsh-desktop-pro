@@ -258,6 +258,15 @@ try {
   assert.ok(!header.includes('cost_yuan'))
   assert.ok(csv.includes('0.236000'), 'CSV writes credits, not raw micro-credits')
 
+  // A header/row misalignment would silently shift every later column.
+  const lines = csv.replace(/^\uFEFF/, '').split('\r\n').filter(line => line !== '')
+  const creditsAt = header.indexOf('credits')
+  const legacyAt = header.indexOf('legacy_cost_yuan')
+  assert.ok(creditsAt >= 0 && legacyAt === creditsAt + 1, 'credits sits immediately before legacy_cost_yuan')
+  const creditedLine = lines.slice(1).find(line => line.split(',')[creditsAt] === '0.236000')
+  assert.ok(creditedLine !== undefined, 'a row carries 0.236000 in the credits column')
+  assert.equal(creditedLine.split(',').length, header.length, 'every CSV row has the same number of cells as its header')
+
   // Legacy cost must keep accruing on failed requests, exactly as before this feature.
   // Run this last so the summary and CSV assertions above keep their fixed values.
   await db.run('UPDATE catalog_models SET input_price = $1, output_price = $2 WHERE tenant_id = $3 AND id = $4', [2_000_000, 8_000_000, 'policy-test', 'credited-chat'])
