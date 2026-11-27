@@ -944,7 +944,7 @@ After a successful credited request in the fixture, add:
 
 ```js
   const summary = await api('GET', '/admin/api/usage/summary')
-  assert.equal(summary.body.totals.creditsMicro, 7_272_000, 'summary sums the four credited successes (0.236 + 2.36 + 2.36 + 2.36 credits)')
+  assert.equal(summary.body.totals.creditsMicro, 7_316_000, 'summary sums the four credited successes (0.236 + 2.36 + 2.36 + 2.36 credits)')
   assert.equal(summary.body.totals.uncredited, 1, 'only the deliberately unpriced success counts as uncredited; failures and refusals do not')
   assert.equal(summary.body.totals.costMicros, 0, 'legacy totals remain numeric and separate')
   const requests = await api('GET', '/admin/api/usage/requests')
@@ -957,6 +957,14 @@ After a successful credited request in the fixture, add:
   assert.ok(header.includes('legacy_cost_yuan'))
   assert.ok(!header.includes('cost_yuan'))
   assert.ok(csv.includes('0.236000'), 'CSV writes credits, not raw micro-credits')
+  // A header/row misalignment would silently shift every later column.
+  const lines = csv.replace(/^\uFEFF/, '').split('\r\n').filter(line => line !== '')
+  const creditsAt = header.indexOf('credits')
+  const legacyAt = header.indexOf('legacy_cost_yuan')
+  assert.ok(creditsAt >= 0 && legacyAt === creditsAt + 1, 'credits sits immediately before legacy_cost_yuan')
+  const creditedLine = lines.slice(1).find(line => line.split(',')[creditsAt] === '0.236000')
+  assert.ok(creditedLine !== undefined, 'a row carries 0.236000 in the credits column')
+  assert.equal(creditedLine.split(',').length, header.length, 'every CSV row has the same number of cells as its header')
 
   // Legacy cost must keep accruing on failed requests, exactly as before this feature.
   // Run this last so the summary and CSV assertions above keep their fixed values.
@@ -1398,6 +1406,8 @@ v8 只新增积分配置和字段，不改名、不换算历史费用。旧 `cos
 旧费用额度标记为“旧版费用”，不能新建，也不能把已有额度的统计指标从费用改成积分；需要积分额度时请新建。没有旧价格的新模型不受旧费用额度覆盖，应为这些模型先建立积分额度。
 
 CSV 导出包含 `credits` 与 `legacy_cost_yuan` 两列。前者来自微积分，后者来自保留的微元历史字段；已有对账脚本需要相应调整列名。
+
+升级前已经成功、但没有积分的历史请求，在汇总里会被算作“未计积分”，因为它们确实没有产生积分。这不是故障，也不是数据丢失；判断历史费用请看 `legacy_cost_yuan` 和旧费用额度。
 
 ### 回滚
 
