@@ -1,528 +1,555 @@
-# 积分额度模型改造 · 设计文档
+# 积分额度模型改造 · 设计文档（审查修正版）
 
 - 日期：2026-11-27
 - 状态：待实现
 - 项目：dsh-desktop-pro / apps/server + apps/console
 - 参考：MonkeyCode 积分模型（`MonkeyCode/monkeyai/backend/internal/billing/`）
+- 审查报告：`code-review-report-20261127-1109.md`
 
 ## 1. 背景与目标
 
 ### 现状
 
-dsh-desktop-pro 的模型计费目前基于**金额**（元）：
+模型计费目前基于金额（元）：
 
-- `CatalogModel.prices`：每模型独立定价（元/百万 Token）
-- `costOf(tokens, prices)`：计算费用（微元，scale=1e6）
-- `gateway_requests.cost_micros`：记录每请求费用
-- `quotas.metric='cost'`：额度按费用统计
+- `CatalogModel.prices`：每模型独立定价（元/百万 Token）。
+- `costOf(tokens, prices)`：计算微元金额（scale=1e6）。
+- `gateway_requests.cost_micros`：记录请求费用。
+- `quotas.metric='cost'`：费用额度。
+- 未登记模型和未定价模型可以正常统计 Token，但不计费用。
 
 ### 目标
 
-参考 MonkeyCode 的积分模型，改为**积分制**：
-
-1. **两层积分模型**：基础汇率（全局 Policy）× 模型倍率（每模型 multiplier）
-2. **计量单位**：从"元"改为"积分"
-3. **保持现有额度模型**：事后统计、周期/范围/动作不变
-4. **全部替换**：模型编辑、额度页、用量分析、CSV 导出全部改为积分
+1. 采用两层积分模型：全局基础汇率 × 模型倍率。
+2. 新请求以积分计量；控制台、额度和 CSV 导出以积分为主。
+3. 保留现有事后统计、额度周期、范围和阻断/降级行为。
+4. **不把旧金额数值改名为积分**：旧费用数据与旧费用额度保持原语义，新积分从零开始记账。
 
 ### 非目标（YAGNI）
 
-- ❌ 预扣/结算/回滚（MonkeyCode 的严格钱包模型）—— 保持现有事后统计
-- ❌ 流水账本（credit_ledger_entries）—— 不需要逐笔记账
-- ❌ 积分充值/购买 —— 只做发放和消耗
-- ❌ SQLite 兼容 —— 只支持 PostgreSQL
+- 不做预扣、结算、回滚钱包。
+- 不做流水账本、积分充值或购买。
+- 不做周期积分发放；因此不引入 `root_credits`、`cycle` 等无消费者的配置。
+- 不做全局计费开关；避免与模型启用状态混淆。
+- 不支持 SQLite；目标数据库仅为 PostgreSQL。
 
-## 2. 关键决策
+## 2. 修正后的关键决策
 
 | 决策点 | 选择 | 理由 |
 |---|---|---|
-| 超额阻断 | 接受轻微超支 | 保持现有事后统计模型，改动最小 |
-| 积分模型 | 两层（基础汇率 × 倍率） | MonkeyCode 已验证，改基础汇率只改一处 |
-| 基础汇率默认值 | Input=100, Cached=20, Output=400 | 沿用 MonkeyCode 的经验值 |
-| 模型倍率默认值 | 全部 1.0 | 不猜测业务需求，管理员后续自己调 |
-| 前端展示 | 全部替换为积分 | 概念统一，不混淆 |
-| 额度指标 | `cost` 改名为 `credits` | 语义清晰，一次性迁移 |
-| 用量分析 | 费用列改为积分列 | 包括 CSV 导出 |
-| 积分精度 | 6 位小数（scale=1e6） | 与现有 cost_micros 一致 |
-| 额度周期 | 不扩展 | 保持现有 minute/5h/day/week/month |
-| 数据库 | 只支持 PostgreSQL | 本地开发也连远程 PostgreSQL |
+| 超额阻断 | 接受轻微超支 | 保留现有事后统计模型 |
+| 积分模型 | 基础汇率 × 模型倍率 | 基础汇率只维护一处 |
+| 默认基础汇率 | 输入 100、缓存 20、输出 400 积分/百万 Token | 沿用参考实现的默认值 |
+| 现有模型倍率 | 1.0 | 不推断不同模型的业务价格 |
+| 历史金额 | 原样保留，不改名、不换算 | 防止金额被误读为积分 |
+| 历史费用额度 | 保持 `metric='cost'` 和原 `amount`，作为旧版额度继续工作 | 不静默改变阻断阈值 |
+| 新积分额度 | 只聚合新写入的 `credits_micro` | 历史金额行不会进入积分统计 |
+| 未登记模型 | 不计积分 | 保留现有免费/未定价行为 |
+| 主动不计积分的模型 | `multiplier IS NULL` | 与默认 1.0 明确区分 |
+| 积分精度 | 微积分整数，scale=1e6 | 避免浮点累计误差 |
+| 控制台语言 | 只新增中文文案 | 控制台已固定为中文 |
+| 数据库 | PostgreSQL | 本地开发同样连接远程 PostgreSQL |
 
-## 3. 架构
+## 3. 架构与数据流
 
-### 3.1 两层积分模型
+```text
+全局 Policy                         模型目录
+Input=100                           multiplier=1.0 / 10.0 / NULL
+Cached=20                                  │
+Output=400                                 │
+       │                                   │
+       └───────────────┬───────────────────┘
+                       ▼
+          creditOf(tokens, policy, multiplier)
+                       │
+                       ▼
+       gateway_requests.credits_micro（新列）
 
-```
-┌─────────────────────────────────────────┐
-│  第一层：基础汇率（全局 Policy）         │
-│  Input:  100 积分/百万 Token             │
-│  Cached:  20 积分/百万 Token             │
-│  Output: 400 积分/百万 Token             │
-└──────────────┬──────────────────────────┘
-               │
-               ▼ 乘上
-┌─────────────────────────────────────────┐
-│  第二层：模型倍率（每模型 multiplier）   │
-│  DeepSeek:  1x                           │
-│  GPT-4:     10x                          │
-│  Claude:    20x                          │
-└──────────────┬──────────────────────────┘
-               │
-               ▼ 得到
-┌─────────────────────────────────────────┐
-│  实际积分消耗                            │
-│  = (input×100 + cached×20 + output×400) │
-│    × multiplier                          │
-└─────────────────────────────────────────┘
+旧 prices ── costOf() ──> cost_micros（保留原列）
+                           仅用于旧版费用额度及历史对账
+
+新积分额度：SUM(credits_micro)
+旧费用额度：SUM(cost_micros)
+两者互不转换、互不混算。
 ```
 
-### 3.2 数据流
+请求完成后的记账顺序：
 
-```
-模型配置                          额度检查                        记账
-    │                                │                              │
-    ▼                                ▼                              ▼
-┌─────────────┐              ┌──────────────┐              ┌──────────────┐
-│ 模型目录    │              │ 额度规则     │              │ 请求完成     │
-│ multiplier  │              │ metric=credits│             │ 实际 tokens  │
-└──────┬──────┘              └──────┬───────┘              └──────┬───────┘
-       │                            │                              │
-       ▼                            ▼                              ▼
-┌─────────────┐              ┌──────────────┐              ┌──────────────┐
-│ 基础汇率    │              │ 查询已用积分 │              │ creditOf()   │
-│ Policy      │──────────────│ (SUM)        │              │ 计算积分     │
-│ Input=100   │              │              │              │              │
-│ Output=400  │              │ 超额 → 429   │              │              │
-└──────┬──────┘              └──────┬───────┘              └──────┬───────┘
-       │                            │                              │
-       │                            │                              ▼
-       │                            │                       ┌──────────────┐
-       │                            │                       │ 写 credits   │
-       │                            │                       │ _micro 列    │
-       │                            │                       └──────────────┘
-       │                            │                              │
-       └────────────────────────────┴──────────────────────────────┘
-                                    │
-                                    ▼
-                          ┌──────────────────┐
-                          │ 用量分析/额度页  │
-                          │ 显示积分         │
-                          └──────────────────┘
-```
+1. 完成模型白名单与额度检查。
+2. 若发生额度降级，先把当前目录项替换为 fallback 模型。
+3. 使用**最终选中的目录项**读取积分倍率，计算 `creditsMicro`。
+4. 若该目录项仍有旧版价格，同时计算 `costMicros`，让旧费用额度在过渡期继续工作。
+5. 一次写入请求记录；写失败仍按现有机制停止转发。
 
-## 4. 数据库设计
+## 4. 数据库设计（修正版）
 
 ### 4.1 v8 migration
 
-在 `apps/server/src/migrations.ts` 末尾追加：
+在 `apps/server/src/migrations.ts` 的 `MIGRATIONS` 数组末尾追加：
 
-```js
+```ts
 {
   id: 8,
   statements: [
-    // ---- 1. 新增全局 Policy 表（基础汇率） ----
+    // 全局基础汇率。数值单位均为微积分/百万 Token。
     `CREATE TABLE billing_policy (
       tenant_id TEXT PRIMARY KEY,
-      input_credits_per_million BIGINT NOT NULL DEFAULT 100000000,    -- 100 积分（scale=1e6）
-      cached_credits_per_million BIGINT NOT NULL DEFAULT 20000000,    -- 20 积分
-      output_credits_per_million BIGINT NOT NULL DEFAULT 400000000,   -- 400 积分
-      root_credits BIGINT NOT NULL DEFAULT 10000000000,               -- 每周发放 10000 积分
-      cycle TEXT NOT NULL DEFAULT 'weekly',                           -- daily/weekly/monthly
-      enabled INTEGER NOT NULL DEFAULT 1,
+      input_credits_per_million BIGINT NOT NULL DEFAULT 100000000,
+      cached_credits_per_million BIGINT NOT NULL DEFAULT 20000000,
+      output_credits_per_million BIGINT NOT NULL DEFAULT 400000000,
       updated_at BIGINT NOT NULL
     )`,
 
-    // ---- 2. 模型表加 multiplier 字段 ----
-    `ALTER TABLE catalog_models ADD COLUMN multiplier BIGINT NOT NULL DEFAULT 1000000`,  -- 1.0（scale=1e6）
+    // NULL 表示该模型主动不计积分；已有模型的默认值是 1.0。
+    `ALTER TABLE catalog_models ADD COLUMN multiplier BIGINT DEFAULT 1000000`,
+    `ALTER TABLE catalog_models ADD CONSTRAINT catalog_models_multiplier_check
+      CHECK (multiplier IS NULL OR multiplier > 0)`,
 
-    // ---- 3. 请求表：cost_micros → credits_micro ----
-    `ALTER TABLE gateway_requests RENAME COLUMN cost_micros TO credits_micro`,
-
-    // ---- 4. 额度表：metric='cost' → 'credits' ----
-    `UPDATE quotas SET metric = 'credits' WHERE metric = 'cost'`,
-
-    // ---- 5. 用量日汇总表同步改名 ----
-    `ALTER TABLE gateway_usage RENAME COLUMN cost_micros TO credits_micro`,
+    // 新积分写入独立列。cost_micros 原样保留，禁止改名或直接换算。
+    `ALTER TABLE gateway_requests ADD COLUMN credits_micro BIGINT`,
   ],
 }
 ```
 
+v8 **不包含**以下操作：
+
+- 不修改 `gateway_usage`：该表只有请求数和 Token 字段，没有费用列。
+- 不修改旧 `cost_micros`。
+- 不修改旧额度的 `metric='cost'` 或 `amount`。
+- 不删除旧模型的 `input_price`、`output_price`、`cache_read_price`：它们在过渡期用于旧费用额度和回滚兼容。
+
 ### 4.2 字段说明
 
-**`billing_policy` 表**：
+`billing_policy`：
 
 | 字段 | 类型 | 默认值 | 含义 |
 |---|---|---|---|
-| `tenant_id` | TEXT | PK | 租户隔离 |
-| `input_credits_per_million` | BIGINT | 100000000 | 输入 100 积分/百万 Token（scale=1e6） |
-| `cached_credits_per_million` | BIGINT | 20000000 | 缓存 20 积分/百万 Token（scale=1e6） |
-| `output_credits_per_million` | BIGINT | 400000000 | 输出 400 积分/百万 Token（scale=1e6） |
-| `root_credits` | BIGINT | 10000000000 | 每周发放 10000 积分（scale=1e6） |
-| `cycle` | TEXT | 'weekly' | 发放周期 |
-| `enabled` | INTEGER | 1 | 是否启用计费（1=启用，0=禁用） |
-| `updated_at` | BIGINT | now | 更新时间（Unix 毫秒时间戳） |
+| `tenant_id` | TEXT | 主键 | 每租户一条 Policy |
+| `input_credits_per_million` | BIGINT | 100000000 | 输入 100 积分/百万 Token |
+| `cached_credits_per_million` | BIGINT | 20000000 | 缓存 20 积分/百万 Token |
+| `output_credits_per_million` | BIGINT | 400000000 | 输出 400 积分/百万 Token |
+| `updated_at` | BIGINT | 无 | 最后修改的 Unix 毫秒时间戳 |
 
-**注意**：所有积分相关字段都用 BIGINT 存微积分（scale=1e6），避免浮点误差。例如 100 积分存为 100000000。
+以上三个价格字段均存微积分，例如 100 积分存为 `100000000`。
 
-**`catalog_models.multiplier`**：
+`catalog_models.multiplier`：
 
-| 字段 | 类型 | 默认值 | 含义 |
-|---|---|---|---|
-| `multiplier` | BIGINT | 1000000 | 模型倍率（1.0 = 1000000） |
-
-**为什么 BIGINT 而非 REAL**：与积分精度一致（6 位小数），避免浮点误差。
-
-### 4.3 已有数据的处理
-
-| 场景 | 处理 |
+| 值 | 含义 |
 |---|---|
-| 现有模型 | `multiplier` 默认 1.0（所有模型同价） |
-| 现有额度 | `metric='cost'` 自动改为 `'credits'` |
-| 现有请求记录 | `cost_micros` 自动改名为 `credits_micro`，数值不变 |
-| 无 Policy 记录 | 首次访问时自动创建默认 Policy（见 store.ts） |
+| `1000000` | 1.0 倍，已有模型和新模型的默认值 |
+| 其他正整数 | 按 scale=1e6 表示倍率，如 0.5 倍为 `500000` |
+| `NULL` | 主动不计积分，用量仍统计 |
+
+`gateway_requests.credits_micro`：
+
+- 仅新版记账路径写入。
+- 旧记录的该列为 NULL，不进入积分合计。
+- `status='ok'` 才计入积分额度，沿用现有规则。
+- 未登记、主动不计积分或请求失败的行保持 NULL。
+
+### 4.3 历史数据切换规则
+
+| 数据 | 升级后行为 |
+|---|---|
+| 旧 `cost_micros` | 数值和字段名均不变 |
+| 旧 `quotas.metric='cost'` | 原样保留，不按积分重解释 |
+| 旧费用额度 `amount` | 原样保留 |
+| 新积分记录 | 写 `credits_micro`，不写旧记录回填 |
+| 新积分额度 | 只 SUM 非 NULL 的 `credits_micro` |
+| 有旧价格的模型 | 过渡期双写 `cost_micros` 和 `credits_micro` |
+| 无旧价格的模型 | `cost_micros` 为 NULL，只写积分 |
+
+这保证升级前后金额账目不变，同时让新积分账目有清晰起点，无需假设“1 积分等于多少元”。
 
 ## 5. 核心计算逻辑
 
-### 5.1 积分计算函数
+### 5.1 Policy 类型
 
-在 `apps/server/src/metering.ts` 中，将 `costOf` 替换为 `creditOf`：
+```ts
+export interface Policy {
+  inputCreditsPerMillion: number
+  cachedCreditsPerMillion: number
+  outputCreditsPerMillion: number
+  updatedAt: number
+}
+
+export const DEFAULT_POLICY_RATES = {
+  inputCreditsPerMillion: 100_000_000,
+  cachedCreditsPerMillion: 20_000_000,
+  outputCreditsPerMillion: 400_000_000,
+} as const
+```
+
+`store.policy()` 在租户尚无记录时创建默认行并返回。懒创建必须幂等：使用 `INSERT ... ON CONFLICT (tenant_id) DO NOTHING` 后读取，不能让两个并发首次请求产生主键冲突。`store.updatePolicy()` 只更新显式提交的字段，省略字段保持原值。
+
+### 5.2 Token 口径
+
+`prompt_tokens`/`input_tokens` 包含缓存命中部分，因此计费输入为：
+
+```text
+billableInput = tokens.input - tokens.cacheRead
+```
+
+不得重复计算缓存 Token。若 `cacheRead > input` 或任何 Token 数为负数/非安全整数，视为无效上游用量并抛出 `RangeError`，记账失败按现有机制处理。
+
+### 5.3 积分计算
 
 ```ts
 /**
- * 积分计算：两层模型（基础汇率 × 模型倍率）。
- * 
- * @param tokens 实际 Token 用量
- * @param policy 全局基础汇率（从 billing_policy 读）
- * @param multiplier 模型倍率（从 catalog_models.multiplier 读，scale=1e6）
- * @returns 微积分（scale=1e6），未定价模型返回 null
+ * 返回微积分整数。multiplier 为 NULL 表示主动不计积分。
+ * 全程使用 bigint，只在最后四舍五入一次。
  */
 export function creditOf(
   tokens: Tokens,
   policy: Policy,
-  multiplier: number
+  multiplier: number | null,
 ): number | null {
-  if (!policy.enabled) return null
-  
-  // 缓存命中回退到输入价
-  const cacheReadPrice = policy.cachedCreditsPerMillion ?? policy.inputCreditsPerMillion
-  
-  // 基础积分 = (input × Input + cached × Cached + output × Output) / 1e6
-  const base = Math.round(
-    (tokens.input * policy.inputCreditsPerMillion +
-     tokens.cacheRead * cacheReadPrice +
-     tokens.output * policy.outputCreditsPerMillion) / MILLION
-  )
-  
-  // 应用模型倍率（multiplier 是 scale=1e6 的整数）
-  return Math.round(base * multiplier / MILLION)
-}
-```
+  if (multiplier === null) return null
 
-**示例**：
-- DeepSeek Chat（multiplier=1.0）：1000 input + 500 output → (1000×100 + 500×400)/1e6 × 1.0 = **0.3 积分**
-- GPT-4（multiplier=10.0）：同样用量 → **3 积分**
-- 缓存命中示例：1000 input（含 800 cached）+ 500 output → (200×100 + 800×20 + 500×400)/1e6 × multiplier = **0.236 积分 × multiplier**
-
-### 5.2 Policy 数据结构
-
-```ts
-/** 全局基础汇率：所有模型共享的计费标准。 */
-export interface Policy {
-  inputCreditsPerMillion: number    // scale=1e6，如 100 积分 = 100000000
-  cachedCreditsPerMillion: number   // scale=1e6
-  outputCreditsPerMillion: number   // scale=1e6
-  rootCredits: number               // 每周发放额度，scale=1e6
-  cycle: 'daily' | 'weekly' | 'monthly'
-  enabled: boolean
-}
-
-/** 默认 Policy（与 MonkeyCode 一致）。 */
-export const DEFAULT_POLICY: Policy = {
-  inputCreditsPerMillion: 100_000_000,    // 100 积分
-  cachedCreditsPerMillion: 20_000_000,    // 20 积分
-  outputCreditsPerMillion: 400_000_000,   // 400 积分
-  rootCredits: 10_000_000_000,            // 10000 积分
-  cycle: 'weekly',
-  enabled: true,
-}
-```
-
-### 5.3 模型目录结构调整
-
-```ts
-export interface CatalogModel {
-  id: string
-  name: string
-  upstreamId: string
-  upstreamModel: string
-  /** 模型倍率（scale=1e6，1.0 = 1000000）。替代原有的 prices 字段。 */
-  multiplier: number
-  contextWindow: number | null
-  tags: string[]
-  recommended: boolean
-  enabled: boolean
-  updatedAt: number
-}
-```
-
-**移除**：`prices: { input, output, cacheRead }` 字段。所有模型的价格现在由全局 Policy + multiplier 共同决定。
-
-### 5.4 额度指标改名
-
-```ts
-export const METRICS = ['tokens', 'credits', 'requests'] as const
-export type Metric = typeof METRICS[number]
-
-function metricSql(metric: Metric): string {
-  if (metric === 'tokens') return "SUM(CASE WHEN status = 'ok' THEN input_tokens + cache_read_tokens + output_tokens ELSE 0 END)"
-  if (metric === 'credits') return "SUM(CASE WHEN status = 'ok' THEN COALESCE(credits_micro, 0) ELSE 0 END)"
-  return "SUM(CASE WHEN status <> 'refused' THEN 1 ELSE 0 END)"
-}
-```
-
-### 5.5 记账逻辑修改
-
-在 `apps/server/src/proxy.ts` 中：
-
-```ts
-// 读取模型倍率
-const model = await store.model(entry.model)
-const multiplier = model?.multiplier ?? MILLION  // 默认 1.0
-
-// 读取全局 Policy
-const policy = await store.policy()
-
-// 计算积分
-const credits = creditOf(tokens, policy, multiplier)
-
-// 写入 credits_micro 列
-await metering.record({ ...entry, creditsMicro: credits })
-```
-
-## 6. API 设计
-
-### 6.1 新增 Policy 管理端点
-
-```ts
-// ---------- 基础汇率配置 ----------
-
-/** 读取全局基础汇率。 */
-router.get('/admin/api/policy', async (ctx) => {
-  await admin(ctx, false)  // 审计员也可读
-  const policy = await store.policy()
-  sendJson(ctx.res, 200, policy)
-})
-
-/** 更新全局基础汇率（仅管理员）。 */
-router.put('/admin/api/policy', async (ctx) => {
-  const me = await admin(ctx)  // 写操作，审计员 read_only
-  const body = await readJson(ctx.req) as Partial<Policy>
-  
-  // 校验：所有字段必须是正整数
-  if (body.inputCreditsPerMillion !== undefined && body.inputCreditsPerMillion <= 0) {
-    throw new HttpError(400, 'invalid_policy')
+  const counts = [tokens.input, tokens.cacheRead, tokens.output]
+  const rates = [
+    policy.inputCreditsPerMillion,
+    policy.cachedCreditsPerMillion,
+    policy.outputCreditsPerMillion,
+  ]
+  if (![...counts, ...rates, multiplier].every(Number.isSafeInteger)) {
+    throw new RangeError('credit_amount_out_of_range')
   }
-  // ... 其他字段类似
-  
-  const updated = await store.updatePolicy(body)
-  await store.audit({ 
-    actorType: 'admin', 
-    actorId: me.id, 
-    action: 'policy.updated', 
-    detail: body 
-  })
-  sendJson(ctx.res, 200, updated)
+  if (counts.some(value => value < 0) || rates.some(value => value <= 0) || multiplier <= 0) {
+    throw new RangeError('invalid_credit_input')
+  }
+  if (tokens.cacheRead > tokens.input) throw new RangeError('invalid_token_usage')
+
+  const input = BigInt(tokens.input - tokens.cacheRead)
+  const cached = BigInt(tokens.cacheRead)
+  const output = BigInt(tokens.output)
+  const numerator =
+    input * BigInt(policy.inputCreditsPerMillion)
+    + cached * BigInt(policy.cachedCreditsPerMillion)
+    + output * BigInt(policy.outputCreditsPerMillion)
+
+  const scaled = numerator * BigInt(multiplier)
+  const denominator = 1_000_000n * 1_000_000n
+  let result = scaled / denominator
+  const remainder = scaled % denominator
+  if (remainder * 2n >= denominator) result += 1n
+  if (result > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new RangeError('credit_amount_out_of_range')
+  }
+  return Number(result)
+}
+```
+
+示例：
+
+- 1000 输入 + 500 输出，1.0 倍：300000 微积分，即 0.3 积分。
+- 同样用量，10.0 倍：3000000 微积分，即 3 积分。
+- 1000 输入（其中 800 缓存）+ 500 输出，1.0 倍：236000 微积分，即 0.236 积分。
+
+### 5.4 记账调用（修正）
+
+在 `apps/server/src/proxy.ts` 中复用已选中的 `entry`，不新增 `store.model()`：
+
+```ts
+const policy = await store.policy()
+const creditsMicro = entry === undefined
+  ? null
+  : creditOf(tokens, policy, entry.multiplier)
+
+// 旧费用字段只在旧价格仍存在时计算，供旧费用额度继续使用。
+const costMicros = entry === undefined ? null : costOf(tokens, {
+  input: entry.prices.input === null ? null : Math.round(entry.prices.input * 1_000_000),
+  output: entry.prices.output === null ? null : Math.round(entry.prices.output * 1_000_000),
+  cacheRead: entry.prices.cacheRead === null ? null : Math.round(entry.prices.cacheRead * 1_000_000),
+})
+
+await recorded({
+  ...record,
+  tokens,
+  costMicros,
+  creditsMicro,
+  // 其余现有字段保持不变
 })
 ```
 
-## 7. 前端改动
+旧价格到微元的转换沿用当前 proxy 中的内联逻辑，不新增转换helper；不得把旧价格换算成积分。
 
-### 7.1 模型编辑页（`page-models.js`）
+fallback 后 `entry` 已指向实际使用的模型，因此倍率来自实际服务模型，而非最初请求的模型。
 
-**改动**：
-- 删除"价格"字段组（input/output/cacheRead 三个输入框）
-- 新增"积分倍率"字段（单个数字输入框）
+**旧费用额度的覆盖边界**：双写只对仍保留旧价格的模型继续累计旧费用。没有旧价格的新模型不会被旧费用额度覆盖，因此部署时必须为每个仍受旧费用额度约束的模型保留旧价格，或先建立并验证对应的积分额度。运维文档必须明确这一点，不能把“旧额度保留”误解为自动覆盖未来新增的所有模型。
 
-```js
-// 原代码
-field(t('价格（元/百万 Token）'), h('div', { class: 'field-row' },
-  field(t('输入'), priceInput),
-  field(t('输出'), priceOutput),
-  field(t('缓存命中'), priceCacheRead)
-))
+## 6. 数据合同与额度行为
 
-// 新代码
-field(t('积分倍率'), multiplierInput, 
-  t('相对于基础汇率的倍数。例如：1 = 基础价，10 = 10 倍基础价。'))
+### 6.1 同时保留旧字段和新增字段
+
+`RequestRecord`、用量汇总和查询结果采用：
+
+```ts
+costMicros: number | null       // 旧版费用，过渡期保留
+creditsMicro: number | null     // 新版积分
 ```
 
-**校验**：
-- 必须 > 0
-- 支持小数（如 0.5 表示半价）
-- 默认 1.0
+`CatalogModel` 同时保留：
 
-### 7.2 额度页（`page-quotas.js`）
-
-**改动**：
-- 统计指标下拉框：`费用` → `积分`
-- 上限输入框：单位从"元"改为"积分"
-- 提示文案：`按模型目录里的价格计算` → `按基础汇率和模型倍率计算`
-
-```js
-// 原代码
-const METRIC_LABEL = { tokens: 'Token', cost: '费用（元）', requests: '请求数' }
-
-// 新代码
-const METRIC_LABEL = { tokens: 'Token', credits: '积分', requests: '请求数' }
+```ts
+multiplier: number | null       // 新积分倍率
+prices: { input: number | null; output: number | null; cacheRead: number | null }  // 旧费用，仅供兼容
 ```
 
-### 7.3 用量分析页（`page-usage.js`）
+新控制台主视图只展示积分；旧字段用于旧费用额度、历史核对和回滚。所有读写方在同一次变更中更新，不允许只改数据库列名而漏掉 API 映射。
 
-**改动**：
-- 表格列"费用"改为"积分"
-- 数值格式化：`cost_micros / 1e6` → `credits_micro / 1e6`
-- CSV 导出列名：`费用（元）` → `积分`
+### 6.2 额度指标
 
-```js
-// 原代码
-{ label: t('费用（元）'), cell: row => formatCost(row.costMicros) }
+内部类型在过渡期支持四种：
 
-// 新代码
-{ label: t('积分'), cell: row => formatCredits(row.creditsMicro) }
+```ts
+export type Metric = 'tokens' | 'credits' | 'requests' | 'cost'
 ```
 
-### 7.4 新增基础汇率配置页
+- `cost`：旧版费用额度，只读历史语义和已有规则，不再作为新建额度的选项。
+- `credits`：新版积分额度，新建向导的选项之一。
+- 新建 `metric='cost'` 返回 `400 legacy_metric`；已有 cost 额度允许查看、修改和删除，避免运维被困住。
 
-**位置**：控制台"系统设置"里新增"计费配置"标签页。
+聚合 SQL 明确分离：
 
-**表单**：
-
-```
-┌────────────────────────────────────┐
-│  基础汇率配置                       │
-│                                    │
-│  输入 Token 价格                   │
-│  [100] 积分/百万 Token             │
-│                                    │
-│  缓存命中价格                      │
-│  [20] 积分/百万 Token              │
-│                                    │
-│  输出 Token 价格                   │
-│  [400] 积分/百万 Token             │
-│                                    │
-│  每周发放额度                      │
-│  [10000] 积分                      │
-│                                    │
-│  发放周期                          │
-│  [每周 ▾]                          │
-│                                    │
-│  [ ] 启用计费                      │
-│                                    │
-│  [保存]                            │
-└────────────────────────────────────┘
+```ts
+if (metric === 'cost') {
+  return "SUM(CASE WHEN status = 'ok' THEN COALESCE(cost_micros, 0) ELSE 0 END)"
+}
+if (metric === 'credits') {
+  return "SUM(CASE WHEN status = 'ok' THEN COALESCE(credits_micro, 0) ELSE 0 END)"
+}
 ```
 
-## 8. 测试计划
+额度的周期、范围、80% 预警、阻断和 fallback 规则不变。
 
-新增 `scripts/check-credits.mjs` 契约测试：
+### 6.3 429 错误文案
 
-| 测试项 | 断言 |
-|---|---|
-| 默认 Policy | 首次访问返回默认值（Input=100, Cached=20, Output=400） |
-| Policy 更新 | 修改后保存，重新读取验证 |
-| 积分计算 | DeepSeek（1x）：1000 input + 500 output → 0.3 积分 |
-| 积分计算 | GPT-4（10x）：同样用量 → 3 积分 |
-| 积分计算 | 缓存命中：cached=100 → 按 Cached 价计算 |
-| 未定价模型 | `enabled=false` → credits=null |
-| 额度检查 | `metric=credits` 正确聚合 `credits_micro` |
-| 额度阻断 | 超额返回 429 |
-| 额度降级 | 超额切换到 fallback 模型 |
-| 数据迁移 | 现有 `cost_micros` 自动改名为 `credits_micro` |
-| 数据迁移 | 现有 `quotas.metric='cost'` 自动改为 `'credits'` |
-| 模型倍率 | 现有模型 multiplier=1.0 |
+`apps/server/src/proxy.ts` 必须分别处理：
 
-## 9. 迁移策略
+- `cost`：按微元转为元，显示旧费用额度。
+- `credits`：按微积分转为积分，显示积分额度。
+- `tokens`、`requests`：保持现有行为。
 
-### 阶段 1：部署新版本（含 v8 migration）
+新增回归测试，确保积分额度不会被误报为 requests，且显示值不是未除以 1e6 的微积分整数。
 
-服务端启动时自动执行 v8 migration。
+### 6.4 CSV 导出
 
-### 阶段 2：验证迁移
+服务端 `GET /admin/api/usage/export` 同步修改：
 
-```bash
-# 检查表结构
-docker compose exec postgres psql -U dsh -d dsh -c "\d catalog_models"
-docker compose exec postgres psql -U dsh -d dsh -c "\d gateway_requests"
-docker compose exec postgres psql -U dsh -d dsh -c "\d quotas"
+- 新增 `credits` 列，值由 `credits_micro / 1e6` 得到，保留 6 位小数；NULL 导出空字符串。
+- 原 `cost_yuan` 改名为 `legacy_cost_yuan`，值仍来自 `cost_micros / 1e6`，用于旧账目对账。
+- 控制台导出说明写清两个列的含义；主界面不再以费用为分析维度。
 
-# 检查数据
-docker compose exec postgres psql -U dsh -d dsh -c "SELECT COUNT(*) FROM quotas WHERE metric='cost'"  # 应为 0
-docker compose exec postgres psql -U dsh -d dsh -c "SELECT COUNT(*) FROM quotas WHERE metric='credits'"  # 应为旧数据数量
-```
+这是一次明确的 CSV 合同变更，部署说明中必须提示已有对账脚本调整列名。
 
-### 阶段 3：配置基础汇率
+## 7. Policy 与模型 API 校验
 
-管理员登录控制台 → 系统设置 → 计费配置：
-- 确认默认值（Input=100, Cached=20, Output=400）
-- 按需调整
+### 7.1 Policy 端点
 
-### 阶段 4：调整模型倍率
+- `GET /admin/api/policy`：管理员和审计员可读。
+- `PUT /admin/api/policy`：仅管理员可写；审计员得到 `403 read_only`。
 
-管理员逐个模型设置倍率。
+PUT 接受以下可选字段，且至少提交一个：
 
-### 回滚策略
+- `inputCreditsPerMillion`
+- `cachedCreditsPerMillion`
+- `outputCreditsPerMillion`
 
-如果迁移出问题：
+每个字段必须满足：
+
+- JSON number。
+- `Number.isSafeInteger(value)`。
+- 范围为 `1..1_000_000_000_000`（含边界）。
+
+其他规则：
+
+- 未知字段返回 `400 invalid_policy`。
+- 空对象返回 `400 empty_patch`。
+- 省略字段保持原值，不会被清空或恢复默认值。
+- 更新成功后写 `policy.updated` 审计事件，detail 只含提交的 Policy 字段。
+
+### 7.2 模型倍率
+
+`saveModel` 的 `multiplier` 规则：
+
+- `undefined`：编辑时保持原值；新建时为 1000000（1.0 倍）。
+- `null`：主动不计积分。
+- 其他值：必须是 `1..1_000_000_000` 范围内的安全整数，对应 0.000001 至 1000 倍。
+
+前端以小数字符串输入，按十进制字符串拆分到 6 位小数，禁止直接用浮点乘法生成存储值。超过 6 位小数、非有限数、0、负数均拒绝。
+
+### 7.3 行为矩阵
+
+| 场景 | 转发 | 积分 |
+|---|---|---|
+| 未登记模型 | 按现有规则走默认上游 | NULL，不计积分 |
+| 已登记，multiplier=1.0 | 正常 | 基础积分 |
+| 已登记，multiplier=10.0 | 正常 | 基础积分 ×10 |
+| 已登记，multiplier=NULL | 正常 | 不计积分 |
+| 模型 enabled=false | 拒绝 403 model_disabled | 无新计费 |
+| fallback 到另一个模型 | 转发到 fallback | 使用 fallback 模型倍率 |
+| 请求失败或流中断 | 按现有错误路径 | 不进入成功积分合计 |
+
+本期没有 `policy.enabled`，不存在“全局禁用计费”的隐含分支。
+
+## 8. 前端改动
+
+### 8.1 模型目录
+
+- 列表显示“积分倍率”，如 `1×`、`10×`；NULL 显示“未计积分”。
+- 编辑表单用“积分倍率”替代价格输入组，并提供“此模型不计积分”的明确选项。
+- 新建模型默认 1.0 倍。
+- 旧价格字段不在新界面暴露，但服务端仍保留兼容数据。
+
+### 8.2 额度页
+
+- 新建额度只提供 Token、积分、请求数。
+- 旧 cost 额度标注“旧版费用额度”，仍可修改或删除。
+- 积分上限、已用量和预警都以积分为单位，支持 6 位小数。
+- 相关提示改为“按基础汇率和实际服务模型的倍率计算”。
+
+### 8.3 用量分析与概览
+
+- 默认分析指标改为积分，主图、占比、成员排行、模型排行都读取 `creditsMicro`。
+- 主界面不再把旧 cost 作为默认指标；旧费用额度页面除外。
+- 未计积分请求单独计数，不再显示“没有定价”的旧费用提示。
+- 概览页、成员详情页、用量明细页同步改为积分字段。
+
+### 8.4 基础汇率配置
+
+控制台“系统设置”新增“积分汇率”标签页，只包含：
+
+- 输入 Token 价格（积分/百万 Token）。
+- 缓存命中价格（积分/百万 Token）。
+- 输出 Token 价格（积分/百万 Token）。
+
+不出现每周发放额度、发放周期或启用计费开关。保存失败展示具体字段错误，成功后刷新 Policy。
+
+### 8.5 必须同步更新的消费者
+
+除上述页面外，变更清单必须包含：
+
+- `apps/console/format.js`：新增积分格式化，旧元格式化仅供旧费用额度。
+- `apps/console/page-overview.js`：概览读取积分汇总。
+- `apps/console/page-members.js`：成员用量和额度读取积分，同时能展示旧费用额度。
+- `apps/console/page-usage.js`：指标、图表、占比、明细均改用积分。
+- `apps/console/page-settings.js`：记录说明和汇率配置。
+- `apps/console/api.js`：新增错误码与 CSV 合同说明。
+- `apps/server/src/app.ts`：CSV 导出和汇总响应。
+
+## 9. 测试计划
+
+新增 `scripts/check-credits.mjs`，并在 PostgreSQL 上运行；SQLite 不再是本功能的支持目标。
+
+### 9.1 计算与记账
+
+- 1 倍、10 倍、0.5 倍、小数精度与四舍五入边界。
+- 缓存 Token 不重复计费；`cacheRead=input`、零 Token、非法 Token、超大结果。
+- 未登记模型、multiplier=NULL、模型禁用、请求失败、流中断。
+- fallback 后使用实际服务模型倍率。
+- 双写时旧费用值保持原计算结果，新积分值独立正确。
+
+### 9.2 迁移与历史数据
+
+- 从填充过数据的 v7 PostgreSQL 库升级：有/无旧费用、NULL 费用、旧费用额度、空表。
+- v8 后 `gateway_usage` 结构和数据完全不变。
+- 旧 `cost_micros` 和旧额度 `amount` 完全不变。
+- 积分合计不包含升级前的行；新积分额度从 0 开始。
+- 旧费用额度仍按原语义聚合和阻断。
+- migration 重复启动保持幂等；回滚演练后旧应用可读旧费用数据。
+
+### 9.3 额度与 API
+
+- 积分额度阻断和 fallback，断言 429 的数值、单位和错误类型。
+- 旧费用额度仍显示元，不会落入 requests 分支。
+- 新建 cost 额度返回 `legacy_metric`；已有 cost 额度可修改/删除。
+- Policy 默认值、部分更新、每字段上下界、非整数、未知字段、空对象、租户隔离和审计员只读。
+- CSV 同时包含 `credits` 和 `legacy_cost_yuan`，NULL 与数值格式正确。
+
+### 9.4 控制台
+
+- 模型、额度、概览、成员、用量和设置页面字段一致。
+- 新建/编辑/未计积分模型的完整流程。
+- 积分与旧费用不会混排或串字段。
+
+## 10. 部署、验证与回滚
+
+### 10.1 部署前
+
+1. 备份 PostgreSQL。
+2. 记录现有费用额度，供管理员确认过渡期行为。
+3. 确认部署包包含本功能全部读写方更新。
+
+### 10.2 部署后
+
+1. 确认 v8 只新增 Policy 表、multiplier 和 credits_micro。
+2. 确认 `gateway_usage` 未变化。
+3. 确认旧 `cost_micros`、旧额度 metric 和 amount 未变化。
+4. 在控制台确认基础汇率，再按需设置模型倍率。
+5. 创建一条小额积分测试额度，发送测试请求，核对积分、429 文案、CSV 和审计事件。
+6. 确认旧费用额度在过渡期仍按原规则工作。
+
+### 10.3 回滚
 
 ```sql
--- 回滚列名
-ALTER TABLE gateway_requests RENAME COLUMN credits_micro TO cost_micros;
-ALTER TABLE gateway_usage RENAME COLUMN credits_micro TO cost_micros;
-UPDATE quotas SET metric = 'cost' WHERE metric = 'credits';
-
--- 删除新表
+ALTER TABLE gateway_requests DROP COLUMN IF EXISTS credits_micro;
+ALTER TABLE catalog_models DROP CONSTRAINT IF EXISTS catalog_models_multiplier_check;
+ALTER TABLE catalog_models DROP COLUMN IF EXISTS multiplier;
 DROP TABLE IF EXISTS billing_policy;
-
--- 删除 multiplier 列（PostgreSQL 支持）
-ALTER TABLE catalog_models DROP COLUMN multiplier;
 ```
 
-## 10. 向后兼容
+旧 `cost_micros` 和旧费用额度始终未改，因此旧应用回滚后仍能读取。回滚期间只写入过积分的模型会失去新版倍率配置，这是已记录的功能性回滚结果，不影响旧价格数据。
 
-| 场景 | 行为 |
+## 11. 向后兼容与限制
+
+| 项目 | 行为 |
 |---|---|
-| 现有部署升级 | v8 migration 自动执行，现有数据自动迁移 |
-| 现有模型 | multiplier=1.0，价格由全局 Policy 决定 |
-| 现有额度 | metric='cost' 自动改为 'credits' |
-| 现有请求记录 | cost_micros 自动改名为 credits_micro |
-| 现有 CSV 导出 | 列名从"费用（元）"改为"积分" |
-| 回滚 | 见上文回滚策略 |
-
-## 11. 已知限制
-
-| 限制 | 说明 |
-|---|---|
-| 多实例部署 | Policy 缓存需同步（现有 store 机制已处理） |
-| 价格变更 | 修改基础汇率不影响历史记录（已记账的积分不变） |
-| 倍率变更 | 修改模型倍率不影响历史记录（已记账的积分不变） |
-| 精度 | 6 位小数（scale=1e6），与现有 cost_micros 一致 |
-| 数据库 | 只支持 PostgreSQL，不支持 SQLite |
-| 超额阻断 | 接受轻微超支（并发请求可能让实际用量略超额度，文档已知限制） |
+| 历史费用记录 | 原字段原值保留 |
+| 旧费用额度 | 继续有效，控制台标为旧版 |
+| 新建积分额度 | 不含任何升级前历史用量 |
+| 旧模型价格列 | 过渡期保留，供旧费用和回滚使用 |
+| 对外 CSV | `cost_yuan` 改为 `legacy_cost_yuan`，新增 `credits`；属明确合同变更 |
+| 控制台语言 | 本期只提供中文文案 |
+| 价格/倍率变更 | 不追溯修改已写入的历史费用或积分 |
+| 超额阻断 | 仍允许现有并发窗口造成轻微超支 |
+| 多实例 | Policy 读取/缓存必须按现有 store 机制同步；失败不得返回其他租户配置 |
+| 数据库 | 仅支持 PostgreSQL |
 
 ## 12. 改动清单
 
 | 文件 | 改动 |
 |---|---|
-| `apps/server/src/migrations.ts` | +v8：积分相关迁移 |
-| `apps/server/src/metering.ts` | `costOf` → `creditOf`，Metric=cost → credits，CatalogModel.prices → multiplier |
-| `apps/server/src/store.ts` | +Policy CRUD |
-| `apps/server/src/app.ts` | +Policy 管理端点 |
-| `apps/server/src/proxy.ts` | 记账时调用 creditOf |
-| `apps/console/page-models.js` | 模型编辑：价格 → 倍率 |
-| `apps/console/page-quotas.js` | 额度：费用 → 积分 |
-| `apps/console/page-usage.js` | 用量：费用列 → 积分列 |
-| `apps/console/page-settings.js` | 新增：基础汇率配置 |
-| `apps/console/api.js` | describeError + 额度文案 |
-| `apps/console/i18n.js` / `i18n-en.js` | 新文案 |
-| `apps/console/style.css` | 积分相关样式 |
-| `scripts/check-credits.mjs` | 新建：契约测试 |
-| `package.json` | `check:credits` script |
+| `apps/server/src/migrations.ts` | v8：新增 Policy、nullable multiplier、独立 credits_micro；不碰 gateway_usage 和旧额度 |
+| `apps/server/src/metering.ts` | creditOf、Policy 类型、双字段记账、积分/旧费用聚合、模型读写 |
+| `apps/server/src/store.ts` | Policy 读取、懒创建、部分更新、租户隔离 |
+| `apps/server/src/app.ts` | Policy API、CSV 导出、完整汇总响应 |
+| `apps/server/src/proxy.ts` | 使用最终 entry 的倍率，双写积分/旧费用，正确 429 文案 |
+| `apps/console/page-models.js` | 倍率编辑与未计积分选项 |
+| `apps/console/page-quotas.js` | 积分额度、旧费用额度兼容、正确单位 |
+| `apps/console/page-usage.js` | 全部分析维度和明细改读积分 |
+| `apps/console/page-overview.js` | 概览积分汇总 |
+| `apps/console/page-members.js` | 成员积分用量和旧额度展示 |
+| `apps/console/page-settings.js` | 三项积分汇率配置 |
+| `apps/console/format.js` | 积分格式化与标签，旧费用仅用于旧额度 |
+| `apps/console/api.js` | 新错误码映射 |
+| `apps/console/style.css` | 积分配置及倍率样式，仅使用语义颜色变量 |
+| `scripts/check-credits.mjs` | PostgreSQL 契约测试 |
+| `package.json` | `check:credits`，并接入打包检查链 |
+| `docs/enterprise.zh.md` | 新积分语义、旧费用过渡、CSV 合同变更、回滚说明 |
+
+## 13. 审查问题关闭对照
+
+| 审查项 | 修正结果 |
+|---|---|
+| Critical-1 | 删除对不存在 `gateway_usage.cost_micros` 的所有操作，并新增 v7→v8 测试 |
+| Critical-2 | 旧费用不改名不换算；新增独立积分列；旧额度原样保留 |
+| Major-3 | 移除不存在的 `store.model(entry.model)`；直接使用 fallback 后的 entry |
+| Major-4 | 明确未登记、主动不计积分、模型禁用和 fallback 的完整行为矩阵 |
+| Major-5 | 补齐请求类型、汇总、CSV、概览、成员页和共享格式化器 |
+| Major-6 | 明确 credits 的 429 单位与回归测试 |
+| Major-7 | 完整定义 Policy 与 multiplier 校验、部分更新、未知字段和空对象行为 |
+| Minor-8 | bigint 一次最终舍入，明确非法输入与超范围处理 |
+| Minor-9 | 删除无消费者的 root_credits、cycle、enabled 配置 |
+| Suggestion-10 | 本期只做中文控制台文案 |
+| 行尾空格 | 本文档写入后必须通过 `git diff --check` |
