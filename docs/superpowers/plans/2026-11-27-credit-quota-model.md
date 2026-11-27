@@ -402,7 +402,7 @@ import { loadConfig } from '../apps/server/src/config.ts'
 const app = await createApp({ config: loadConfig({
   DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
   DSH_TENANT_ID: 'policy-test', DSH_TENANT_NAME: 'Policy test', DSH_DEV_LOGIN: '1', DSH_BOOTSTRAP_TOKEN: 'bootstrap-secret', DSH_GATEWAY: 'none',
-}), db })
+}), db: await openDb(databaseUrl) })
 const base = await app.listen()
 const login = await fetch(base + '/admin/api/session', { method: 'POST', body: JSON.stringify({ token: 'bootstrap-secret' }) })
 const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
@@ -425,7 +425,14 @@ Inside the existing `try`, after the tenant-isolation assertion, add:
   assert.equal((await api('GET', '/admin/api/policy')).body.inputCreditsPerMillion, 110_000_000, 'invalid patches do not change the policy')
 ```
 
-Keep this app open for the model, quota, gateway and CSV tasks. In the existing outer `finally`, add `await app.close()` immediately before `await db.close()`, so failures cannot leave the listener running. Do not close the app in this task.
+Keep this app open for the model, quota, gateway and CSV tasks. Each app owns its own pool because `app.close()` calls `db.close()` on the db it was given (`app.ts:1104-1112`); sharing one pool between two apps makes the second close reject with "Called end on pool more than once". In the outer `finally`, close each app and then the shared handle:
+
+```js
+} finally {
+  await app?.close()
+  await db.close()
+}
+```
 
 - [ ] **Step 2: Prove failure**
 
@@ -720,7 +727,7 @@ const gatewayApp = await createApp({ config: loadConfig({
   DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
   DSH_TENANT_ID: 'policy-test', DSH_TENANT_NAME: 'Policy test', DSH_DEV_LOGIN: '1', DSH_GATEWAY: 'direct',
   DSH_UPSTREAM_URL: 'http://127.0.0.1:' + String(upstreamAddress.port), DSH_UPSTREAM_KEY: 'test-upstream-key',
-}), db })
+}), db: await openDb(databaseUrl) })
 const gatewayBase = await gatewayApp.listen()
 // Task 4 changed the input rate to 110 credits; restore the documented default
 // before using the fixed arithmetic expectations below.
@@ -783,7 +790,19 @@ assert.equal((await callModel('fallback-chat')).status, 503, 'the next request i
 await db.run('ALTER TABLE billing_policy_offline RENAME TO billing_policy')
 ```
 
-Add `await gatewayApp.close()`, `await new Promise(resolve => upstreamServer.close(resolve))`, and `await app.close()` to the outer `finally` before `await db.close()`, in that order. Restore `billing_policy_offline` in the `finally` too if an assertion can interrupt the sequence.
+Close in the outer `finally` in this order, each app closing its own pool:
+
+```js
+} finally {
+  await new Promise(resolve => upstreamServer.close(resolve))
+  if (billingRenamed) await db.run('ALTER TABLE billing_policy_offline RENAME TO billing_policy')
+  await gatewayApp?.close()
+  await app?.close()
+  await db.close()
+}
+```
+
+Declare `let billingRenamed = false` before `try` and set it true when the table is renamed, so a failed assertion cannot leave the rename in place. Do not add a second `db.close()` for a pool an app already owns.
 
 - [ ] **Step 2: Prove failure**
 
