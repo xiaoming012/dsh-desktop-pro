@@ -28,6 +28,7 @@ import {
 import { migrate } from './migrations.ts'
 import { createMarket, type Market } from './market.ts'
 import { createMetering, localDay, type Metering } from './metering.ts'
+import { validatePolicyPatch } from './policy.ts'
 import { startRetention } from './retention.ts'
 import { installProxy, PROXY_PREFIX } from './proxy.ts'
 import { createStore, ROLES, type Role, type Store, type User } from './store.ts'
@@ -842,6 +843,18 @@ export async function createApp(options: AppOptions): Promise<App> {
     await metering.deleteModel(ctx.params['id'] ?? '')
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'catalog.model.deleted', target: ctx.params['id'] })
     sendJson(ctx.res, 200, { ok: true })
+  })
+
+  router.get('/admin/api/policy', async (ctx) => {
+    await admin(ctx, false)
+    sendJson(ctx.res, 200, await store.policy())
+  })
+  router.put('/admin/api/policy', async (ctx) => {
+    const me = await admin(ctx)
+    const patch = validatePolicyPatch(await readJson(ctx.req))
+    const saved = await store.updatePolicy(patch)
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'policy.updated', detail: patch })
+    sendJson(ctx.res, 200, saved)
   })
 
   router.get('/admin/api/usage/summary', async (ctx) => {

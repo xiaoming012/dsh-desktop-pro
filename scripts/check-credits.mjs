@@ -42,6 +42,8 @@ import { openDb } from '../apps/server/src/db.ts'
 import { migrate } from '../apps/server/src/migrations.ts'
 import { createSealer } from '../apps/server/src/crypto.ts'
 import { createStore } from '../apps/server/src/store.ts'
+import { createApp } from '../apps/server/src/app.ts'
+import { loadConfig } from '../apps/server/src/config.ts'
 
 const databaseUrl = process.env.DSH_CHECK_DATABASE_URL
 if (databaseUrl === undefined || databaseUrl === '') {
@@ -51,6 +53,7 @@ const parsedDatabase = new URL(databaseUrl)
 if (!parsedDatabase.pathname.startsWith('/dsh_test_')) throw new Error('The contract database name must start with dsh_test_')
 
 const db = await openDb(databaseUrl)
+let app
 try {
   // The guard above proves this is a throwaway database; reset it so repeated
   // runs and leftover state never change the fixed expectations below.
@@ -81,8 +84,40 @@ try {
   const isolated = createStore(db, 'policy-other', createSealer('x'.repeat(40)))
   await isolated.ensureTenant('Other tenant')
   assert.equal((await isolated.policy()).inputCreditsPerMillion, 100_000_000, 'another tenant gets its own defaults')
+
+  // Task 3 changed the input rate; start from a known baseline.
+  await store.updatePolicy({ inputCreditsPerMillion: 100_000_000 })
+
+  app = await createApp({ config: loadConfig({
+    DSH_PUBLIC_URL: 'http://127.0.0.1', DSH_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+    DSH_TENANT_ID: 'policy-test', DSH_TENANT_NAME: 'Policy test', DSH_DEV_LOGIN: '1', DSH_BOOTSTRAP_TOKEN: 'bootstrap-secret', DSH_GATEWAY: 'none',
+  }), db })
+  const base = await app.listen()
+  const login = await fetch(base + '/admin/api/session', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: 'bootstrap-secret' }),
+  })
+  assert.equal(login.status, 200, 'the bootstrap token opens a console session')
+  const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+  assert.ok(cookie.startsWith('dsh_console='), 'the console cookie is set')
+  const api = async (method, path, body) => {
+    const response = await fetch(base + path, {
+      method,
+      headers: { cookie, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    return { status: response.status, body: await response.json() }
+  }
+
+  assert.equal((await api('GET', '/admin/api/policy')).body.inputCreditsPerMillion, 100_000_000)
+  assert.deepEqual(await (async () => { const r = await api('PUT', '/admin/api/policy', { inputCreditsPerMillion: 110_000_000 }); return [r.status, r.body.inputCreditsPerMillion] })(), [200, 110_000_000])
+  for (const patch of [{}, { unknown: 1 }, { inputCreditsPerMillion: 0 }, { inputCreditsPerMillion: -1 }, { inputCreditsPerMillion: 1.5 }, { inputCreditsPerMillion: Number.MAX_SAFE_INTEGER + 1 }, { cachedCreditsPerMillion: '20' }, { outputCreditsPerMillion: null }]) {
+    assert.equal((await api('PUT', '/admin/api/policy', patch)).status, 400, JSON.stringify(patch))
+  }
+  assert.equal((await api('GET', '/admin/api/policy')).body.inputCreditsPerMillion, 110_000_000, 'invalid patches do not change the policy')
 } finally {
-  await db.close()
+  // `app.close()` ends the pool of the db it was given; ending it twice rejects.
+  if (app === undefined) await db.close()
+  else await app.close()
 }
 console.log('✓ migration 8 and tenant-scoped policy persistence')
 
