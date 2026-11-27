@@ -604,6 +604,8 @@ git commit -m "feat(server): persist per-model credit multipliers"
 
 **Files:**
 - Modify: `apps/server/src/metering.ts` (`Metric`, `metricSql`, `saveQuota`, `Quota` comment)
+- Modify: `scripts/check-gateway.mjs` (the per-person limit moves to credits)
+- Modify: `scripts/demo-enterprise.mjs` (demo quotas move to credits)
 - Test: `scripts/check-credits.mjs`
 
 - [ ] **Step 1: Add failing quota tests**
@@ -629,6 +631,34 @@ Inside the app fixture, add:
   assert.equal(legacyQuota.body.error, 'legacy_metric')
   assert.equal((await api('DELETE', '/admin/api/quotas/' + creditQuota.body.id)).status, 200, 'remove the test block before the gateway accounting fixture')
 ```
+
+Existing scripts already create cost quotas through the API, so forbidding them breaks those scripts. Update them in the same task:
+
+In `scripts/check-gateway.mjs`, the per-person blocking limit becomes a credit limit (one request costs 0.3 credits, so 0.001 is spent at once):
+
+```js
+  const own = (await admin('POST', '/admin/api/quotas', { scopeType: 'user', scopeId: person.id, period: 'day', metric: 'credits', amount: 0.001, action: 'block' })).body
+```
+
+and its expectation:
+
+```js
+  assert.deepEqual(status.map(item => [item.quota.metric, item.spent]).sort(), [['credits', true], ['tokens', true]])
+```
+
+Keep `check-gateway.mjs:175` asserting `costMicros === 3000` unchanged: legacy cost accounting must keep working.
+
+In `scripts/demo-enterprise.mjs`, change the three demo quotas from `metric: 'cost'` to `metric: 'credits'` with the same amounts (2000, 30, 80), and give each demo request record a real credit value by importing `creditOf` and `DEFAULT_POLICY_RATES`:
+
+```js
+import { DEFAULT_POLICY_RATES } from '../apps/server/src/policy.ts'
+```
+
+```js
+          creditsMicro: status === 'ok' ? creditOf(tokens, { ...DEFAULT_POLICY_RATES, updatedAt: 0 }, 1_000_000) : null,
+```
+
+Adjust that snippet to the script's actual record-building code and imports; do not change its behaviour beyond replacing the legacy quota metric and adding the credit field.
 
 Run the PostgreSQL contract.
 Expected: FAIL because credits currently use unscaled integer amounts and cost creation is still accepted.
@@ -687,7 +717,7 @@ Run the PostgreSQL contract, `npm run lint`, `npm run typecheck`, and `node scri
 Expected: all pass.
 
 ```bash
-git add apps/server/src/metering.ts scripts/check-credits.mjs
+git add apps/server/src/metering.ts scripts/check-credits.mjs scripts/check-gateway.mjs scripts/demo-enterprise.mjs
 git commit -m "feat(server): add scaled credit quotas with immutable metrics"
 ```
 
