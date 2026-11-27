@@ -42,6 +42,7 @@ const NAV = [
     { href: '#/usage', label: t('用量分析'), icon: 'chart' },
     { href: '#/quotas', label: t('额度'), icon: 'gauge' },
     { href: '#/gateway', label: t('网关设置'), icon: 'gateway' },
+    { href: '#/billing', label: t('积分汇率'), icon: 'gauge' },
   ] },
   { group: t('设备与安全'), items: [
     { href: '#/devices', label: t('设备'), icon: 'device', count: () => counts.devices },
@@ -62,6 +63,7 @@ const ROUTES = [
   [/^#\/models$/, models.render],
   [/^#\/usage$/, usage.render],
   [/^#\/quotas$/, quotas.render],
+  [/^#\/billing$/, settings.renderBilling],
   [/^#\/market$/, (ctx) => market.render(ctx, 'approved')],
   [/^#\/market\/(blocked|sources)$/, market.render],
   [/^#\/skills$/, skills.renderList],

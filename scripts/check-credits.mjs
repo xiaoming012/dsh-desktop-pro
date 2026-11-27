@@ -2,6 +2,20 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { parseScaledDecimal } from '../apps/server/src/decimal.ts'
+import { readFile } from 'node:fs/promises'
+
+// Static contracts for the console, which has no build step and no unit tests.
+const modelSource = await readFile(new URL('../apps/console/page-models.js', import.meta.url), 'utf8')
+const policySource = await readFile(new URL('../apps/console/page-settings.js', import.meta.url), 'utf8')
+const appSource = await readFile(new URL('../apps/console/app.js', import.meta.url), 'utf8')
+const formatSource = await readFile(new URL('../apps/console/format.js', import.meta.url), 'utf8')
+assert.ok(modelSource.includes('积分倍率'), 'the model editor exposes a multiplier')
+assert.ok(modelSource.includes('此模型不计积分'), 'the editor can mark a model unpriced')
+assert.ok(!modelSource.includes("priceField('input'"), 'the three-price editor is gone')
+assert.ok(policySource.includes('/admin/api/policy'), 'the policy editor reads the policy API')
+assert.ok(appSource.includes("href: '#/billing'") && appSource.includes('settings.renderBilling'), 'the billing page is routed and linked')
+assert.ok(formatSource.includes('export function credits') && formatSource.includes('export function parseCreditInput'), 'shared credit formatting exists')
+console.log('✓ the console exposes multipliers, credit rates and credit formatting')
 
 assert.equal(parseScaledDecimal('100', 1_000_000_000_000), 100_000_000, '100 credits become 100000000 micro-credits')
 assert.equal(parseScaledDecimal('0.000001', 1_000_000_000_000), 1, 'the smallest unit survives')

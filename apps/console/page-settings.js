@@ -1,6 +1,7 @@
 import { t, tf } from './i18n.js'
 import { api } from './api.js'
-import { badge, callout, copyButton, h, icon, pageHead, panel, tabs } from './ui.js'
+import { creditInput, parseCreditInput } from './format.js'
+import { badge, busy, button, callout, copyButton, field, h, icon, pageHead, panel, tabs, toast } from './ui.js'
 
 const PLATFORMS = {
   macos: {
@@ -152,4 +153,41 @@ function setupPanel() {
       h('p', { class: 'muted' }, t('没有网关时，场景包里的模型路由可以不填凭据，由员工自己在 DSH 里保存 API Key。')),
     ],
   })
+}
+
+export async function renderBilling(ctx) {
+  const policy = await api('GET', '/admin/api/policy')
+  const draft = {
+    inputCreditsPerMillion: creditInput(policy.inputCreditsPerMillion),
+    cachedCreditsPerMillion: creditInput(policy.cachedCreditsPerMillion),
+    outputCreditsPerMillion: creditInput(policy.outputCreditsPerMillion),
+  }
+  const writable = ctx.canWrite()
+  const save = async () => {
+    // The API stores scaled integers; the editor shows decimal credits.
+    const payload = Object.fromEntries(Object.entries(draft).map(([key, value]) => [key, parseCreditInput(value)]))
+    await api('PUT', '/admin/api/policy', payload)
+    toast(t('已保存积分汇率'))
+    ctx.refresh()
+  }
+  const saveButton = button(t('保存'), { kind: 'primary', onclick: () => busy(saveButton, save) })
+  const rateField = (key, label) => field(label, h('input', {
+    type: 'text', inputmode: 'decimal', value: draft[key], disabled: !writable,
+    oninput: (event) => { draft[key] = event.target.value },
+  }), t('正数，最多 6 位小数。'))
+  ctx.render([{ label: t('积分汇率') }], [
+    pageHead({
+      title: t('积分汇率'),
+      description: t('所有已计价模型共享这三项基础汇率，实际积分为基础汇率乘以模型倍率。修改只影响之后的请求，历史记录不重算。'),
+    }),
+    panel({
+      title: t('基础汇率'),
+      body: [
+        rateField('inputCreditsPerMillion', t('输入 Token 价格（积分 / 百万 Token）')),
+        rateField('cachedCreditsPerMillion', t('缓存命中价格（积分 / 百万 Token）')),
+        rateField('outputCreditsPerMillion', t('输出 Token 价格（积分 / 百万 Token）')),
+        writable && saveButton,
+      ].filter(Boolean),
+    }),
+  ])
 }

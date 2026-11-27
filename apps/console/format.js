@@ -60,14 +60,38 @@ export function meter(used, amount) {
 /** A limit's amount in its own unit. */
 export function quotaAmount(metric, value) {
   if (metric === 'cost') return yuan(value)
+  if (metric === 'credits') return credits(value) + ' ' + t('积分')
   if (metric === 'tokens') return compact(value) + ' Token'
   return full(value) + ' ' + t('次')
 }
 
 export const PERIOD_LABEL = { minute: t('每分钟'), '5h': t('每 5 小时'), day: t('每天'), week: t('每周'), month: t('每月') }
-export const METRIC_LABEL = { tokens: t('Token 数'), cost: t('费用'), requests: t('请求数') }
+export const METRIC_LABEL = { tokens: t('Token 数'), credits: t('积分'), requests: t('请求数'), cost: t('旧版费用') }
 
 /** Move a YYYY-MM-DD day by a number of days. */
 export function shiftDay(day, days) {
   return new Date(Date.parse(day + 'T00:00:00Z') + days * 86_400_000).toISOString().slice(0, 10)
+}
+
+/** Micro-credits → a decimal string with no currency sign. */
+export function credits(micros) {
+  if (micros === null || micros === undefined) return '—'
+  return (Number(micros) / 1e6).toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: 6 })
+}
+
+/** Micro-credits → the decimal string an editor shows. */
+export function creditInput(micros) {
+  if (micros === null || micros === undefined) return ''
+  const whole = Math.floor(Number(micros) / 1e6)
+  const fraction = String(Number(micros) % 1e6).padStart(6, '0').replace(/0+$/, '')
+  return String(whole) + (fraction === '' ? '' : '.' + fraction)
+}
+
+/** Decimal credits typed in an editor → a safe scaled integer for the server. */
+export function parseCreditInput(text) {
+  const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(String(text).trim())
+  if (match === null) throw new Error(t('请输入大于 0 的数字，最多 6 位小数。'))
+  const scaled = BigInt(match[1]) * 1_000_000n + BigInt((match[2] ?? '').padEnd(6, '0') || '0')
+  if (scaled <= 0n || scaled > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(t('请输入大于 0 且在允许范围内的数字。'))
+  return Number(scaled)
 }

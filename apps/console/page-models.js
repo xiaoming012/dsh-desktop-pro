@@ -1,7 +1,7 @@
-// Model catalog: the upstream model services, and the models people use with their names and prices.
+// Model catalog: the upstream model services, and the models people use with their names and credit multipliers.
 import { t, tf } from './i18n.js'
 import { api } from './api.js'
-import { compact, price } from './format.js'
+import { compact, creditInput, parseCreditInput } from './format.js'
 import { badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, select, table, toast } from './ui.js'
 
 const TAGS = [['reasoning', t('推理')], ['vision', t('看图')], ['code', t('编程')], ['fast', t('快速')], ['long', t('长上下文')]]
@@ -34,7 +34,7 @@ export async function render(ctx) {
   ctx.render([{ label: t('模型目录') }], [
     pageHead({
       title: t('模型目录'),
-      description: t('登记公司能用的模型：员工看到的名字、实际发往哪个上游、按什么价格计费。场景包从这里选模型，用量和额度按这里的价格算钱。'),
+      description: t('登记公司能用的模型：员工看到的名字、实际发往哪个上游、按什么倍率计积分。场景包从这里选模型，用量和积分按全局基础汇率乘以这里的倍率计算。'),
       actions: writable ? [
         button(t('添加上游'), { iconName: 'plus', onclick: () => upstreamDialog(ctx) }),
         button(t('添加模型'), { kind: 'primary', iconName: 'plus', disabled: catalog.upstreams.length === 0, onclick: () => modelDialog(ctx, catalog) }),
@@ -43,21 +43,21 @@ export async function render(ctx) {
     ctx.me.gateway !== 'direct' && callout('warn', t('模型目录只对内置网关生效（DSH_GATEWAY=direct）。')),
     panel({
       title: t('模型'),
-      description: t('员工请求里的模型名对应这里的「模型 ID」。停用的模型立即不能再用。'),
+      description: t('员工请求里的模型名对应这里的「模型 ID」。积分倍率相对全局基础汇率：1 表示基础价，10 表示 10 倍。停用的模型立即不能再用。'),
       flush: true,
       body: table([
         { label: t('模型'), cell: model => h('div', {},
           h('div', { class: 'title-line' }, h('span', { class: 'cell-title' }, model.name), model.recommended && badge(t('推荐'), 'accent'), model.tags.map(tag => badge(TAG_LABEL[tag] ?? tag, 'plain'))),
           h('div', { class: 'cell-sub mono' }, model.id)) },
         { label: t('上游'), cell: model => h('div', {}, h('div', {}, upstreamName.get(model.upstreamId) ?? model.upstreamId), model.upstreamModel !== model.id && h('div', { class: 'cell-sub mono' }, '→ ' + model.upstreamModel)) },
-        { label: t('输入 / 输出（每百万 Token）'), className: 'num', cell: model => model.prices.input === null ? badge(t('未定价'), 'warn') : h('div', {}, price(model.prices.input) + ' / ' + price(model.prices.output), model.prices.cacheRead !== null && h('div', { class: 'cell-sub' }, tf('缓存命中 {p}', { p: price(model.prices.cacheRead) }))) },
+        { label: t('积分倍率'), className: 'num', cell: model => model.multiplier === null ? badge(t('未计积分'), 'warn') : creditInput(model.multiplier) + '×' },
         { label: t('上下文'), className: 'num', cell: model => (model.contextWindow ? compact(model.contextWindow) : '—') },
         { label: t('状态'), cell: model => badge(model.enabled ? t('启用') : t('已停用'), model.enabled ? 'ok' : '') },
         { label: '', className: 'right', cell: model => writable && h('div', { class: 'row-actions' },
           button(t('修改'), { kind: 'small ghost', onclick: () => modelDialog(ctx, catalog, model) }),
           button(model.enabled ? t('停用') : t('启用'), { kind: 'small ghost', onclick: (event) => toggle(model, event.currentTarget) }),
           button(t('删除'), { kind: 'small ghost', onclick: () => removeModel(model) })) },
-      ], catalog.models, { emptyState: empty({ iconName: 'cpu', title: t('还没有登记模型'), text: catalog.upstreams.length === 0 ? t('先添加一个上游（DeepSeek、通义千问、Kimi、内网 vLLM 等任意 OpenAI 兼容接口），再登记模型和价格。') : t('登记模型后，就能按价格统计费用、设置额度，并在场景包里勾选。'), action: writable && catalog.upstreams.length > 0 && button(t('添加模型'), { kind: 'primary', iconName: 'plus', onclick: () => modelDialog(ctx, catalog) }) }) }),
+      ], catalog.models, { emptyState: empty({ iconName: 'cpu', title: t('还没有登记模型'), text: catalog.upstreams.length === 0 ? t('先添加一个上游（DeepSeek、通义千问、Kimi、内网 vLLM 等任意 OpenAI 兼容接口），再登记模型和积分倍率。') : t('登记模型后，就能按积分统计用量、设置额度，并在场景包里勾选。'), action: writable && catalog.upstreams.length > 0 && button(t('添加模型'), { kind: 'primary', iconName: 'plus', onclick: () => modelDialog(ctx, catalog) }) }) }),
     }),
     panel({
       title: t('上游'),
@@ -106,6 +106,9 @@ function modelDialog(ctx, catalog, model) {
   const draft = model
     ? { ...model, prices: { ...model.prices }, tags: [...model.tags] }
     : { id: '', name: '', upstreamId: catalog.upstreams[0]?.id ?? '', upstreamModel: '', prices: { input: null, output: null, cacheRead: null }, contextWindow: null, tags: [], recommended: false, enabled: true }
+  const initialMultiplier = model === undefined ? 1_000_000 : model.multiplier
+  let unpriced = initialMultiplier === null
+  let multiplierText = initialMultiplier === null ? '' : creditInput(initialMultiplier)
   const offered = h('datalist', { id: 'upstream-models' })
   const loadOffered = async () => {
     try {
@@ -122,16 +125,20 @@ function modelDialog(ctx, catalog, model) {
       const save = button(t('保存'), { kind: 'primary', onclick: () => busy(save, async () => {
         const id = (model ? model.id : draft.id).trim()
         if (!id) throw new Error(t('请填写模型 ID。'))
-        if ((draft.prices.input === null) !== (draft.prices.output === null)) throw new Error(t('输入和输出价格要么都填，要么都不填。'))
+        if (!unpriced) parseCreditInput(multiplierText)
         await api('PUT', '/admin/api/catalog/models/' + encodeURIComponent(id), {
-          name: draft.name || id, upstreamId: draft.upstreamId, upstreamModel: draft.upstreamModel || id, prices: draft.prices,
+          name: draft.name || id, upstreamId: draft.upstreamId, upstreamModel: draft.upstreamModel || id, multiplier: unpriced ? null : multiplierText,
           contextWindow: draft.contextWindow, tags: draft.tags, recommended: draft.recommended, enabled: draft.enabled,
         })
         toast(t('已保存模型'))
         close(true)
         ctx.refresh()
       }) })
-      const priceField = (key, label) => field(label, h('input', { type: 'number', min: '0', step: '0.01', value: draft.prices[key] ?? '', placeholder: '—', oninput: (event) => { draft.prices[key] = num(event.target.value) } }))
+      const multiplierInput = h('input', {
+        type: 'text', inputmode: 'decimal', value: multiplierText, disabled: unpriced,
+        placeholder: t('例如 1、0.5、10'),
+        oninput: (event) => { multiplierText = event.target.value },
+      })
       return {
         body: [
           h('div', { class: 'field-row' },
@@ -141,9 +148,13 @@ function modelDialog(ctx, catalog, model) {
             field(t('上游'), select(catalog.upstreams.map(upstream => [upstream.id, upstream.builtin ? t('默认上游') : upstream.name]), draft.upstreamId, (value) => { draft.upstreamId = value; void loadOffered() }, t('上游'))),
             field(t('上游的模型名'), h('input', { value: draft.upstreamModel, class: 'mono', list: 'upstream-models', placeholder: t('留空则与模型 ID 相同'), oninput: (event) => { draft.upstreamModel = event.target.value } }), t('上游实际认的名字。以后换模型版本只改这里，员工那边不用动。'))),
           offered,
-          h('div', { class: 'section-title' }, t('价格（元 / 百万 Token）')),
-          h('div', { class: 'field-row' }, priceField('input', t('输入')), priceField('output', t('输出')), priceField('cacheRead', t('缓存命中'))),
-          h('p', { class: 'help' }, t('按实际采购价填写。缓存命中留空时按输入价计算；都不填表示未定价，用量照常统计但不计费用。')),
+          h('div', { class: 'section-title' }, t('积分')),
+          field(t('积分倍率'), multiplierInput, t('相对于基础汇率的倍数，最多 6 位小数。1 表示基础价，10 表示 10 倍。')),
+          h('label', { class: 'check' }, h('input', {
+            type: 'checkbox', checked: unpriced,
+            onchange: (event) => { unpriced = event.target.checked; multiplierInput.disabled = unpriced },
+          }), t('此模型不计积分')),
+          h('p', { class: 'help' }, t('实际积分 = 基础汇率 × 这个倍率。选择“此模型不计积分”后，用量照常统计但不产生积分。')),
           h('div', { class: 'field-row' },
             field(t('上下文长度'), h('input', { type: 'number', min: '0', value: draft.contextWindow ?? '', placeholder: t('可选'), oninput: (event) => { draft.contextWindow = num(event.target.value) } })),
             field(t('标签'), h('div', { class: 'checks inline' }, TAGS.map(([value, label]) => h('label', { class: 'check' },
