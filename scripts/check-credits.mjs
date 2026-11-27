@@ -38,4 +38,52 @@ assert.equal(creditOf({ input: 500_000, cacheRead: 0, output: 0, reasoning: 0 },
 assert.equal(creditOf({ input: 499_999, cacheRead: 0, output: 0, reasoning: 0 }, fractional, 1_000_000), 0, 'just below half rounds down')
 assert.equal(creditOf({ input: 500_001, cacheRead: 0, output: 0, reasoning: 0 }, fractional, 1_000_000), 1, 'just above half rounds up')
 
+import { openDb } from '../apps/server/src/db.ts'
+import { migrate } from '../apps/server/src/migrations.ts'
+import { createSealer } from '../apps/server/src/crypto.ts'
+import { createStore } from '../apps/server/src/store.ts'
+
+const databaseUrl = process.env.DSH_CHECK_DATABASE_URL
+if (databaseUrl === undefined || databaseUrl === '') {
+  throw new Error('Set DSH_CHECK_DATABASE_URL to an empty PostgreSQL database named dsh_test_*; never use a production database')
+}
+const parsedDatabase = new URL(databaseUrl)
+if (!parsedDatabase.pathname.startsWith('/dsh_test_')) throw new Error('The contract database name must start with dsh_test_')
+
+const db = await openDb(databaseUrl)
+try {
+  // The guard above proves this is a throwaway database; reset it so repeated
+  // runs and leftover state never change the fixed expectations below.
+  await db.run('DROP SCHEMA public CASCADE')
+  await db.run('CREATE SCHEMA public')
+  await migrate(db)
+  await migrate(db)
+  const columns = await db.all('SELECT column_name AS name FROM information_schema.columns WHERE table_name = $1', ['gateway_requests'])
+  assert.ok(columns.some(column => column.name === 'credits_micro'), 'migration 8 adds credits_micro')
+  assert.ok(columns.some(column => column.name === 'cost_micros'), 'historical cost_micros remains')
+  const usageColumns = await db.all('SELECT column_name AS name FROM information_schema.columns WHERE table_name = $1', ['gateway_usage'])
+  assert.ok(!usageColumns.some(column => column.name === 'credits_micro'), 'gateway_usage is untouched')
+  assert.equal((await db.get('SELECT id FROM schema_migrations WHERE id = $1', [8])).id, 8, 'migration 8 is recorded once')
+
+  const store = createStore(db, 'policy-test', createSealer('x'.repeat(40)))
+  await store.ensureTenant('Policy test')
+  const initial = await store.policy()
+  assert.equal(initial.inputCreditsPerMillion, 100_000_000)
+  assert.equal(initial.cachedCreditsPerMillion, 20_000_000)
+  assert.equal(initial.outputCreditsPerMillion, 400_000_000)
+  assert.deepEqual(await Promise.all([store.policy(), store.policy()]), [initial, initial], 'concurrent lazy creation is idempotent')
+
+  const updated = await store.updatePolicy({ inputCreditsPerMillion: 120_000_000 })
+  assert.equal(updated.inputCreditsPerMillion, 120_000_000)
+  assert.equal(updated.outputCreditsPerMillion, 400_000_000, 'partial update preserves omitted fields')
+  assert.ok(updated.updatedAt >= initial.updatedAt)
+
+  const isolated = createStore(db, 'policy-other', createSealer('x'.repeat(40)))
+  await isolated.ensureTenant('Other tenant')
+  assert.equal((await isolated.policy()).inputCreditsPerMillion, 100_000_000, 'another tenant gets its own defaults')
+} finally {
+  await db.close()
+}
+console.log('✓ migration 8 and tenant-scoped policy persistence')
+
 console.log('✓ scaled decimal parsing is exact and bounded')

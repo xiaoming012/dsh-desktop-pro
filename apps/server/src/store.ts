@@ -12,6 +12,7 @@ import { appendAudit, type AuditInput } from './audit.ts'
 import { newId, type Sealer } from './crypto.ts'
 import type { Db } from './db.ts'
 import { HttpError } from './http.ts'
+import { DEFAULT_POLICY_RATES, POLICY_FIELDS, type Policy, type PolicyRates } from './policy.ts'
 
 export type Role = 'member' | 'admin' | 'auditor'
 export const ROLES: readonly Role[] = ['member', 'admin', 'auditor']
@@ -319,12 +320,58 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
     return out
   }
 
+  // ---- billing policy ----
+
+  /**
+   * The tenant's credit rates. Created lazily on first read with the defaults,
+   * so a deployment that never changes them needs no bootstrap step.
+   */
+  async function policy(): Promise<Policy> {
+    const now = Date.now()
+    await db.run(
+      'INSERT INTO billing_policy (tenant_id, input_credits_per_million, cached_credits_per_million, output_credits_per_million, updated_at) '
+      + 'VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id) DO NOTHING',
+      [tenantId, DEFAULT_POLICY_RATES.inputCreditsPerMillion, DEFAULT_POLICY_RATES.cachedCreditsPerMillion, DEFAULT_POLICY_RATES.outputCreditsPerMillion, now])
+    const row = await db.get<{
+      input_credits_per_million: number; cached_credits_per_million: number; output_credits_per_million: number; updated_at: number
+    }>('SELECT input_credits_per_million, cached_credits_per_million, output_credits_per_million, updated_at FROM billing_policy WHERE tenant_id = $1', [tenantId])
+    if (row === undefined) throw new Error('billing policy missing')
+    return {
+      inputCreditsPerMillion: Number(row.input_credits_per_million),
+      cachedCreditsPerMillion: Number(row.cached_credits_per_million),
+      outputCreditsPerMillion: Number(row.output_credits_per_million),
+      updatedAt: Number(row.updated_at),
+    }
+  }
+
+  /** Only the fields present in `patch` change; the rest keep their value. */
+  async function updatePolicy(patch: Partial<PolicyRates>): Promise<Policy> {
+    await policy()
+    const assignments: string[] = []
+    const params: Array<string | number> = []
+    for (const field of POLICY_FIELDS) {
+      const value = patch[field]
+      if (value === undefined) continue
+      const column = { inputCreditsPerMillion: 'input_credits_per_million', cachedCreditsPerMillion: 'cached_credits_per_million', outputCreditsPerMillion: 'output_credits_per_million' }[field]
+      params.push(value)
+      assignments.push(column + ' = $' + String(params.length))
+    }
+    if (assignments.length > 0) {
+      params.push(Date.now())
+      assignments.push('updated_at = $' + String(params.length))
+      params.push(tenantId)
+      await db.run('UPDATE billing_policy SET ' + assignments.join(', ') + ' WHERE tenant_id = $' + String(params.length), params)
+    }
+    return policy()
+  }
+
   return {
     db, tenantId, audit, bumpRevision, ensureTenant, tenant, signingKey, publicKeys,
     hasAdministrator, createFirstAdministrator, passwordHashOf, setPassword,
     users, user, userByEmail, userByIdentity, linkIdentity, createUser, updateUser,
     departments, createDepartment, departmentByPath,
     profiles, profile, profileVersions, createProfile, updateProfile, bindings, bind, unbind, profilesFor,
+    policy, updatePolicy,
   }
 }
 

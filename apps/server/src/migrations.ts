@@ -191,6 +191,26 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       `ALTER TABLE users ADD COLUMN password_updated_at BIGINT`,
     ],
   },
+  {
+    id: 8,
+    statements: [
+      // Credit-based metering. Rates are micro-credits per million tokens, per
+      // tenant; the catalogue's multiplier scales a model's published rates.
+      // `credits_micro` joins the historical `cost_micros`, which stays as it
+      // was recorded: no quota can change metric behind an administrator's back.
+      `CREATE TABLE billing_policy (
+        tenant_id TEXT PRIMARY KEY,
+        input_credits_per_million BIGINT NOT NULL DEFAULT 100000000,
+        cached_credits_per_million BIGINT NOT NULL DEFAULT 20000000,
+        output_credits_per_million BIGINT NOT NULL DEFAULT 400000000,
+        updated_at BIGINT NOT NULL
+      )`,
+      // NULL multiplier means the model is deliberately left unpriced.
+      `ALTER TABLE catalog_models ADD COLUMN multiplier BIGINT DEFAULT 1000000`,
+      `ALTER TABLE catalog_models ADD CONSTRAINT catalog_models_multiplier_check CHECK (multiplier IS NULL OR multiplier > 0)`,
+      `ALTER TABLE gateway_requests ADD COLUMN credits_micro BIGINT`,
+    ],
+  },
 ]
 
 export async function migrate(db: Db): Promise<void> {
