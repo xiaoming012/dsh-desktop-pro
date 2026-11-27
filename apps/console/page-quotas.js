@@ -1,7 +1,7 @@
 // Limits on the built-in gateway: company, department and per-person budgets, and what happens when one is spent.
 import { lang, t, tf } from './i18n.js'
 import { api } from './api.js'
-import { METRIC_LABEL, PERIOD_LABEL, meter, quotaAmount } from './format.js'
+import { METRIC_LABEL, PERIOD_LABEL, creditInput, meter, parseCreditInput, quotaAmount } from './format.js'
 import { badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, select, table, toast } from './ui.js'
 
 export const SCOPE_LABEL = { tenant: t('全公司合计'), department: t('部门合计'), member_default: t('每位成员（默认）'), user: t('指定成员') }
@@ -50,12 +50,13 @@ export async function render(ctx) {
   ctx.render([{ label: t('额度') }], [
     pageHead({
       title: t('额度'),
-      description: t('给全公司、部门和每个人设置用量上限。网关在转发每个请求前检查：所有相关额度都还有余量才放行。'),
+      description: t('给全公司、部门和每个人设置用量上限，默认按积分统计。网关在转发每个请求前检查：所有相关额度都还有余量才放行。旧版费用额度可以继续查看、修改和删除，但不能再新建。'),
       actions: writable ? [button(t('新建额度'), { kind: 'primary', iconName: 'plus', onclick: () => quotaDialog(ctx, { users, departments, catalog }) })] : [],
     }),
     ctx.me.gateway !== 'direct' && callout('warn', t('额度只对内置网关生效（DSH_GATEWAY=direct）。')),
     panel({
       title: t('额度规则'),
+      description: t('上限默认按积分设置：基础汇率 × 实际服务模型的倍率。旧版费用额度沿用原有的金额和统计口径。'),
       flush: true,
       body: table([
         { label: t('适用于'), cell: item => h('div', {}, h('div', { class: 'cell-title' }, scopeName(item.quota, people, deptName)), h('div', { class: 'cell-sub' }, PERIOD_LABEL[item.quota.period] + ' · ' + METRIC_LABEL[item.quota.metric])) },
@@ -67,7 +68,7 @@ export async function render(ctx) {
         { label: '', className: 'right', cell: item => writable && h('div', { class: 'row-actions' },
           button(t('修改'), { kind: 'small ghost', onclick: () => quotaDialog(ctx, { users, departments, catalog }, item.quota) }),
           button(t('删除'), { kind: 'small ghost', onclick: () => remove(item.quota) })) },
-      ], rows, { emptyState: empty({ iconName: 'gauge', title: t('还没有额度'), text: t('不设额度时不限用量。建议先给每位成员设一个每月费用上限，再按部门设预算。'), action: writable && button(t('新建额度'), { kind: 'primary', iconName: 'plus', onclick: () => quotaDialog(ctx, { users, departments, catalog }) }) }) }),
+      ], rows, { emptyState: empty({ iconName: 'gauge', title: t('还没有额度'), text: t('不设额度时不限用量。建议先给每位成员设一个每月积分上限，再按部门设预算。'), action: writable && button(t('新建额度'), { kind: 'primary', iconName: 'plus', onclick: () => quotaDialog(ctx, { users, departments, catalog }) }) }) }),
     }),
     panel({
       title: t('接近或已用完额度的成员'),
@@ -80,38 +81,55 @@ export async function render(ctx) {
         { label: t('状态'), cell: row => row.used >= row.quota.amount ? badge(row.quota.action === 'fallback' ? t('已降级') : t('已用完'), row.quota.action === 'fallback' ? 'warn' : 'bad') : badge(t('接近上限'), 'warn') },
       ], watch, { emptyState: empty({ iconName: 'check', title: t('没有人接近上限') }) }),
     }),
-    callout('info', t('「每位成员（默认）」对每个人单独计算；给某个人单独设了同周期、同指标的额度后，以他自己的为准。部门合计包含下级部门。')),
+    callout('info', t('积分按基础汇率和实际服务模型的倍率计算，只统计成功且计价的请求。旧版费用额度保留原来的微元金额和统计口径，可以查看、修改和删除，但不能再新建。「每位成员（默认）」对每个人单独计算；给某个人单独设了同周期、同指标的额度后，以他自己的为准。部门合计包含下级部门。')),
   ])
 }
 
 export function quotaDialog(ctx, { users, departments, catalog }, quota, preset = {}) {
   const draft = quota
-    ? { ...quota, amount: quota.metric === 'cost' ? quota.amount / 1e6 : quota.amount }
-    : { scopeType: 'member_default', scopeId: null, period: 'month', metric: 'cost', amount: '', action: 'block', fallbackModel: null, ...preset }
+    ? { ...quota, amount: quota.metric === 'cost' || quota.metric === 'credits' ? creditInput(quota.amount) : String(quota.amount) }
+    : { scopeType: 'member_default', scopeId: null, period: 'month', metric: 'credits', amount: '', action: 'block', fallbackModel: null, ...preset }
+  const NEW_METRIC_LABEL = Object.fromEntries(Object.entries(METRIC_LABEL).filter(([key]) => key !== 'cost'))
   return openDialog({
     title: quota ? t('修改额度') : t('新建额度'),
     build: (close) => {
       const host = h('div')
       const save = button(t('保存'), { kind: 'primary', onclick: () => busy(save, async () => {
-        const body = { scopeType: draft.scopeType, scopeId: draft.scopeId, period: draft.period, metric: draft.metric, amount: Number(draft.amount), action: draft.action, fallbackModel: draft.fallbackModel }
-        if (!(body.amount > 0)) throw new Error(t('请填写大于 0 的上限。'))
+        const scaled = draft.metric === 'cost' || draft.metric === 'credits'
+        const amount = scaled ? parseCreditInput(draft.amount) : Number(draft.amount)
+        if (!scaled && !(Number.isSafeInteger(amount) && amount > 0)) throw new Error(t('请填写大于 0 的整数上限。'))
+        // The API parses credits and legacy cost as decimals and scales them itself, so
+        // the wire keeps the exact decimal the editor showed: a scaled number would be
+        // read as decimal credits and multiplied by a million again.
+        const body = { scopeType: draft.scopeType, scopeId: draft.scopeId, period: draft.period, metric: draft.metric, amount: scaled ? creditInput(amount) : amount, action: draft.action, fallbackModel: draft.fallbackModel }
         if (quota) await api('PATCH', '/admin/api/quotas/' + quota.id, body)
         else await api('POST', '/admin/api/quotas', body)
         toast(t('已保存额度'))
         close(true)
         ctx.refresh()
       }) })
-      const unit = () => (draft.metric === 'cost' ? t('元') : draft.metric === 'tokens' ? 'Token' : t('次'))
+      const unit = () => (draft.metric === 'cost' ? t('元') : draft.metric === 'credits' ? t('积分') : draft.metric === 'tokens' ? 'Token' : t('次'))
       const draw = () => host.replaceChildren(...[
         field(t('适用于'), select(Object.entries(SCOPE_LABEL), draft.scopeType, (value) => { draft.scopeType = value; draft.scopeId = null; draw() }, t('适用于')),
           { tenant: t('全公司所有人的用量加在一起计算。'), department: t('这个部门（含下级部门）所有人的用量加在一起计算。'), member_default: t('每个人分别计算，适合做人均上限。'), user: t('只对这个人生效，优先于「每位成员（默认）」。') }[draft.scopeType]),
         draft.scopeType === 'department' && field(t('部门'), select([['', t('选择部门')], ...departments.map(dep => [dep.id, dep.name])], draft.scopeId ?? '', (value) => { draft.scopeId = value || null }, t('部门'))),
         draft.scopeType === 'user' && field(t('成员'), select([['', t('选择成员')], ...users.filter(user => user.status === 'active').map(user => [user.id, user.name + (user.email ? '（' + user.email + '）' : '')])], draft.scopeId ?? '', (value) => { draft.scopeId = value || null }, t('成员'))),
         h('div', { class: 'field-row' },
-          field(t('统计'), select(Object.entries(METRIC_LABEL), draft.metric, (value) => { draft.metric = value; draw() }, t('统计'))),
+          (() => {
+            const control = select(
+              Object.entries(quota ? METRIC_LABEL : NEW_METRIC_LABEL),
+              draft.metric,
+              (value) => { draft.metric = value; draw() },
+              t('统计'),
+            )
+            control.disabled = quota !== undefined
+            return field(t('统计'), control, quota ? t('统计指标不能修改；需要换指标时，请删除后新建。') : undefined)
+          })(),
           field(t('周期'), select(Object.entries(PERIOD_LABEL), draft.period, (value) => { draft.period = value }, t('周期')))),
-        field(tf('上限（{u}）', { u: unit() }), h('input', { type: 'number', min: '0', step: draft.metric === 'cost' ? '0.01' : '1', value: draft.amount, oninput: (event) => { draft.amount = event.target.value } }),
-          draft.metric === 'cost' ? t('按模型目录里的价格计算；没有定价的模型不计费用。') : draft.metric === 'tokens' ? t('输入（含缓存命中）加输出的 Token。') : t('每分钟请求数适合用来防止脚本刷接口。')),
+        field(tf('上限（{u}）', { u: unit() }), h('input', { type: 'number', min: '0', step: draft.metric === 'cost' || draft.metric === 'credits' ? '0.000001' : '1', value: draft.amount, oninput: (event) => { draft.amount = event.target.value } }),
+          draft.metric === 'credits' ? t('按基础汇率和实际服务模型的倍率计算；只统计成功且计价的请求。')
+            : draft.metric === 'cost' ? t('旧版费用额度，保持原有的微元金额和统计口径。')
+              : draft.metric === 'tokens' ? t('输入（含缓存命中）加输出的 Token。') : t('每分钟请求数适合用来防止脚本刷接口。')),
         field(t('用完后'), select([['block', t('拦截请求，提示额度已用完')], ['fallback', t('改用指定的模型继续')]], draft.action, (value) => { draft.action = value; draw() }, t('用完后'))),
         draft.action === 'fallback' && field(t('改用的模型'), select([['', t('选择模型')], ...catalog.models.filter(model => model.enabled).map(model => [model.id, model.name + ' · ' + model.id])], draft.fallbackModel ?? '', (value) => { draft.fallbackModel = value || null }, t('改用的模型')),
           catalog.models.length === 0 ? t('先在模型目录里添加模型。') : t('通常选一个便宜的模型，让员工在额度用完后还能继续工作。')),

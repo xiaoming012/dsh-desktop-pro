@@ -1,11 +1,11 @@
-// Usage: requests, tokens and cost through the built-in gateway, by person, department, model and client.
+// Usage: requests, tokens and credits through the built-in gateway, by person, department, model and client.
 import { t, tf } from './i18n.js'
 import { api } from './api.js'
-import { compact, duration, full, percent, shareBar, shiftDay, yuan } from './format.js'
+import { compact, credits, duration, full, percent, shareBar, shiftDay } from './format.js'
 import { badge, button, callout, empty, h, icon, pageHead, panel, select, table, tabs, timeCell } from './ui.js'
 
 const RANGES = [['1', t('今天')], ['7', t('7 天')], ['30', t('30 天')], ['90', t('90 天')]]
-const MEASURES = { cost: t('费用'), tokens: 'Token', requests: t('请求') }
+const MEASURES = { credits: t('积分'), tokens: 'Token', requests: t('请求') }
 
 /** The usage filter from the page's query: range plus optional person, department and model. */
 export function usageQuery(ctx) {
@@ -38,7 +38,7 @@ export async function render(ctx) {
     return '#/usage' + (next.toString() ? '?' + next : '')
   }
   const go = (changes) => { location.hash = here(changes) }
-  const measure = MEASURES[ctx.query.get('measure')] ? ctx.query.get('measure') : 'cost'
+  const measure = MEASURES[ctx.query.get('measure')] ? ctx.query.get('measure') : 'credits'
   const breakdown = ['user', 'department', 'model', 'client'].includes(ctx.query.get('by')) ? ctx.query.get('by') : 'user'
   const filtered = ['user', 'department', 'model'].some(key => ctx.query.get(key))
 
@@ -56,7 +56,7 @@ export async function render(ctx) {
     kpi(t('请求'), full(totals.requests), tf('成功率 {p}', { p: percent(totals.ok, totals.requests) })),
     kpi('Token', compact(totals.tokens), tf('输入 {i} · 输出 {o}', { i: compact(totals.input + totals.cacheRead), o: compact(totals.output) })),
     kpi(t('缓存命中'), percent(totals.cacheRead, totals.input + totals.cacheRead), tf('{n} Token 来自缓存', { n: compact(totals.cacheRead) })),
-    kpi(t('费用'), yuan(totals.costMicros), totals.unpriced > 0 ? tf('另有 {n} 次请求的模型没有定价', { n: full(totals.unpriced) }) : t('按模型目录里的价格估算'), totals.unpriced > 0 ? 'warn' : ''),
+    kpi(t('积分'), credits(totals.creditsMicro), totals.uncredited > 0 ? tf('另有 {n} 次请求未计积分', { n: full(totals.uncredited) }) : t('按基础汇率和模型倍率计算'), totals.uncredited > 0 ? 'warn' : ''),
     kpi(t('活跃成员'), full(totals.people), totals.refused > 0 ? tf('被拦截 {n} 次', { n: full(totals.refused) }) : t('没有被拦截的请求')),
     kpi(t('首字延迟'), duration(totals.ttftP50), totals.ttftP95 === null ? t('流式请求的中位数') : tf('P95 {v}', { v: duration(totals.ttftP95) }) + (totals.outputSpeed ? ' · ' + tf('{n} Token/秒', { n: totals.outputSpeed }) : '')))
 
@@ -67,13 +67,13 @@ export async function render(ctx) {
     if (breakdown === 'model') return h('a', { href: here({ model: row.key }) }, h('div', { class: 'cell-title' }, modelName.get(row.key) ?? row.key), modelName.has(row.key) && h('div', { class: 'cell-sub mono' }, row.key))
     return row.key === null ? h('span', { class: 'faint' }, t('未知')) : h('span', { class: 'mono' }, row.key)
   }
-  const shareBase = measure === 'cost' ? totals.costMicros : measure === 'tokens' ? totals.tokens : totals.requests
-  const shareOf = (row) => (measure === 'cost' ? row.costMicros : measure === 'tokens' ? row.tokens : row.requests)
+  const shareBase = measure === 'credits' ? totals.creditsMicro : measure === 'tokens' ? totals.tokens : totals.requests
+  const shareOf = (row) => (measure === 'credits' ? row.creditsMicro : measure === 'tokens' ? row.tokens : row.requests)
 
   ctx.render([{ label: t('用量分析') }], [
     pageHead({
       title: t('用量分析'),
-      description: t('经过内置网关的每一个模型请求：谁在用、用了哪些模型、花了多少。只记录用量，不记录对话内容。'),
+      description: t('经过内置网关的每一个模型请求：谁在用、用了哪些模型、产生了多少积分。只记录用量，不记录对话内容。'),
       actions: [h('a', { class: 'btn', href: '/admin/api/usage/export?' + params, download: '' }, icon('download'), t('导出 CSV'))],
     }),
     filters,
@@ -100,7 +100,7 @@ export async function render(ctx) {
               { label: { user: t('成员'), department: t('部门'), model: t('模型'), client: t('客户端') }[breakdown], cell: nameOf },
               { label: t('请求'), className: 'num', cell: row => full(row.requests) },
               { label: 'Token', className: 'num', cell: row => compact(row.tokens) },
-              { label: t('费用'), className: 'num', cell: row => yuan(row.costMicros) },
+              { label: t('积分'), className: 'num', cell: row => credits(row.creditsMicro) },
               { label: t('失败 / 拦截'), className: 'num', cell: row => (row.errors + row.refused > 0 ? h('span', { class: 'bad-text' }, full(row.errors) + ' / ' + full(row.refused)) : h('span', { class: 'faint' }, '0')) },
               { label: tf('占比（{m}）', { m: MEASURES[measure] }), cell: row => shareBar(shareOf(row), shareBase, percent(shareOf(row), shareBase)) },
             ], breakdownRows.slice(0, 50)),
@@ -108,7 +108,7 @@ export async function render(ctx) {
         }),
         await requestsPanel(ctx, params, people, modelName),
       ],
-    callout('info', t('费用按模型目录里填写的价格估算，以上游账单为准。没有定价的模型不计入费用，会单独标出。')),
+    callout('info', t('积分按基础汇率和实际服务模型的倍率计算。未登记、明确设为不计积分的模型，以及失败的请求不进入积分合计。')),
   ])
 }
 
@@ -117,14 +117,14 @@ function trendChart(summary, measure) {
   const byDay = new Map(summary.series.map(row => [row.key, row]))
   const days = []
   for (let day = summary.from; day <= summary.to; day = shiftDay(day, 1)) days.push(day)
-  const value = (row) => (row === undefined ? 0 : measure === 'cost' ? row.costMicros : measure === 'tokens' ? row.tokens : row.requests)
+  const value = (row) => (row === undefined ? 0 : measure === 'credits' ? row.creditsMicro : measure === 'tokens' ? row.tokens : row.requests)
   const max = Math.max(1, ...days.map(day => value(byDay.get(day))))
-  const format = (v) => (measure === 'cost' ? yuan(v) : compact(v))
+  const format = (v) => (measure === 'credits' ? credits(v) : compact(v))
   const columns = days.map(day => {
     const row = byDay.get(day)
     const bar = h('span', { class: 'chart-bar' })
     bar.style.height = (value(row) / max * 100) + '%'
-    return h('div', { class: 'chart-col', title: day + '\n' + t('请求') + ' ' + full(row?.requests ?? 0) + '\nToken ' + full(row?.tokens ?? 0) + '\n' + t('费用') + ' ' + yuan(row?.costMicros ?? 0) }, bar)
+    return h('div', { class: 'chart-col', title: day + '\n' + t('请求') + ' ' + full(row?.requests ?? 0) + '\nToken ' + full(row?.tokens ?? 0) + '\n' + t('积分') + ' ' + credits(row?.creditsMicro ?? 0) }, bar)
   })
   const ticks = days.length <= 1 ? days : [days[0], days[Math.floor((days.length - 1) / 2)], days[days.length - 1]]
   return h('div', { class: 'chart', role: 'img', 'aria-label': t('每日用量趋势') },
@@ -159,7 +159,7 @@ async function requestsPanel(ctx, params, people, modelName) {
       row.fallback_from && h('div', { class: 'cell-sub' }, badge(tf('从 {m} 降级', { m: modelName.get(row.fallback_from) ?? row.fallback_from }), 'warn')),
       row.served_model && row.served_model !== row.model && h('div', { class: 'cell-sub mono' }, '→ ' + row.served_model)) },
     { label: t('输入 / 输出'), className: 'num', cell: row => compact(row.input_tokens + row.cache_read_tokens) + ' / ' + compact(row.output_tokens) },
-    { label: t('费用'), className: 'num', cell: row => yuan(row.cost_micros) },
+    { label: t('积分'), className: 'num', cell: row => credits(row.credits_micro) },
     { label: t('首字 / 总耗时'), className: 'num', cell: row => duration(row.ttft_ms) + ' / ' + duration(row.duration_ms) },
     { label: t('结果'), cell: row => row.status === 'ok' ? badge(t('成功'), 'ok') : h('div', {}, badge(row.status === 'refused' ? t('被拦截') : t('失败'), row.status === 'refused' ? 'warn' : 'bad'), h('div', { class: 'cell-sub' }, ERROR_TEXT[row.error] ?? row.error ?? 'HTTP ' + row.http_status)) },
   ]

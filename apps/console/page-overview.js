@@ -2,7 +2,7 @@ import { t, tf } from './i18n.js'
 import { actionLabel, actionTone, api, deviceState } from './api.js'
 import { rolloutPanel } from './rollout.js'
 import { empty, h, icon, pageHead, panel, relative } from './ui.js'
-import { shiftDay, yuan } from './format.js'
+import { credits, shiftDay } from './format.js'
 
 export async function render(ctx) {
   const [users, devices, profiles, events] = await Promise.all([
@@ -54,7 +54,7 @@ export async function render(ctx) {
           stat(t('24 小时内在线设备'), active.filter(device => device.last_seen_at > dayAgo).length, '#/devices'),
           stat(t('场景包'), profiles.length, '#/profiles'),
           stat(t('模型网关'), ctx.me.gateway === 'litellm' ? 'LiteLLM' : ctx.me.gateway === 'direct' ? t('内置网关') : t('未接入'), '#/gateway'),
-          usage && stat(t('近 30 天模型费用'), yuan(usage.totals.costMicros), '#/usage'),
+          usage && stat(t('近 30 天模型积分'), credits(usage.totals.creditsMicro), '#/usage'),
           usage && stat(t('近 30 天活跃成员'), usage.totals.people, '#/usage?by=user')),
       })),
   ])

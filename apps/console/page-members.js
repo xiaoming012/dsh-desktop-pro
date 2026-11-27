@@ -5,7 +5,7 @@ import {
   badge, busy, button, callout, confirmAction, empty, field, h, icon, initials, openDialog, pageHead, panel, relative, searchBox, select,
   table, timeCell, toast,
 } from './ui.js'
-import { compact, full, meter, percent, PERIOD_LABEL, quotaAmount, shareBar, shiftDay, yuan } from './format.js'
+import { compact, credits, full, meter, percent, PERIOD_LABEL, quotaAmount, shareBar, shiftDay } from './format.js'
 import { quotaDialog, resetText, scopeName } from './page-quotas.js'
 
 const roleBadge = (role) => badge(ROLE_LABEL[role] ?? role, role === 'admin' ? 'accent plain' : 'plain')
@@ -304,12 +304,12 @@ async function memberUsage(ctx, person, departments) {
   const totals = summary.totals
   const figure = (label, value) => h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, label), h('div', { class: 'kpi-value' }, value))
   return [
-    h('div', { class: 'usage-figures' }, figure(t('请求'), full(totals.requests)), figure('Token', compact(totals.tokens)), figure(t('费用'), yuan(totals.costMicros))),
+    h('div', { class: 'usage-figures' }, figure(t('请求'), full(totals.requests)), figure('Token', compact(totals.tokens)), figure(t('积分'), credits(totals.creditsMicro))),
     summary.byModel.length > 0 && h('div', { class: 'section-title' }, t('常用模型')),
     summary.byModel.length > 0 && table([
       { label: t('模型'), cell: row => modelName.get(row.key) ?? row.key },
       { label: t('请求'), className: 'num', cell: row => full(row.requests) },
-      { label: t('费用'), className: 'num', cell: row => yuan(row.costMicros) },
+      { label: t('积分'), className: 'num', cell: row => credits(row.creditsMicro) },
       { label: t('占比'), cell: row => shareBar(row.tokens, totals.tokens, percent(row.tokens, totals.tokens)) },
     ], summary.byModel.slice(0, 5)),
     h('div', { class: 'section-title' }, t('生效的额度')),
