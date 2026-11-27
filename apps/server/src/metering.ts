@@ -18,7 +18,7 @@ import { HttpError } from './http.ts'
 import type { Policy } from './policy.ts'
 
 export const PERIODS = ['minute', '5h', 'day', 'week', 'month'] as const
-export const METRICS = ['tokens', 'cost', 'requests'] as const
+export const METRICS = ['tokens', 'credits', 'requests', 'cost'] as const
 export const SCOPES = ['tenant', 'department', 'member_default', 'user'] as const
 export const QUOTA_ACTIONS = ['block', 'fallback'] as const
 export type Period = typeof PERIODS[number]
@@ -149,7 +149,7 @@ export interface Quota {
   scopeId: string | null
   period: Period
   metric: Metric
-  /** Tokens, requests, or micro-yuan for cost. */
+  /** Tokens/requests as integers; credits as micro-credits; legacy cost as micro-yuan. */
   amount: number
   action: QuotaAction
   fallbackModel: string | null
@@ -221,6 +221,7 @@ function quotaFromRow(row: QuotaRow): Quota {
 function metricSql(metric: Metric): string {
   if (metric === 'tokens') return "SUM(CASE WHEN status = 'ok' THEN input_tokens + cache_read_tokens + output_tokens ELSE 0 END)"
   if (metric === 'cost') return "SUM(CASE WHEN status = 'ok' THEN COALESCE(cost_micros, 0) ELSE 0 END)"
+  if (metric === 'credits') return "SUM(CASE WHEN status = 'ok' THEN COALESCE(credits_micro, 0) ELSE 0 END)"
   return "SUM(CASE WHEN status <> 'refused' THEN 1 ELSE 0 END)"
 }
 
@@ -469,11 +470,17 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
     const period = pick(PERIODS, input['period'], existing?.period, 'period')
     const metric = pick(METRICS, input['metric'], existing?.metric, 'metric')
     const action = pick(QUOTA_ACTIONS, input['action'], existing?.action ?? 'block', 'action')
+    if (existing !== undefined && metric !== existing.metric) throw new HttpError(400, 'metric_immutable')
+    if (existing === undefined && metric === 'cost') throw new HttpError(400, 'legacy_metric')
     let amount = existing?.amount
     if (input['amount'] !== undefined) {
-      const n = Number(input['amount'])
-      if (!Number.isFinite(n) || n <= 0) throw new HttpError(400, 'invalid_amount')
-      amount = metric === 'cost' ? Math.round(n * MILLION) : Math.round(n)
+      amount = metric === 'tokens' || metric === 'requests'
+        ? (() => {
+            const value = Number(input['amount'])
+            if (!Number.isSafeInteger(value) || value <= 0) throw new HttpError(400, 'invalid_amount')
+            return value
+          })()
+        : parseScaledDecimal(input['amount'], Number.MAX_SAFE_INTEGER)
     }
     if (amount === undefined) throw new HttpError(400, 'invalid_amount')
     const fallbackModel = action === 'fallback' ? (typeof input['fallbackModel'] === 'string' ? input['fallbackModel'] : existing?.fallbackModel ?? null) : null

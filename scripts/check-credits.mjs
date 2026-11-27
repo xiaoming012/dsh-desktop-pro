@@ -127,6 +127,24 @@ try {
   for (const multiplier of [0, -1, 'abc', '1.0000001', 1_000_000_001]) {
     assert.equal((await api('PUT', '/admin/api/catalog/models/deepseek-chat', { multiplier })).status, 400, JSON.stringify(multiplier))
   }
+
+  const creditQuota = await api('POST', '/admin/api/quotas', {
+    scopeType: 'member_default', scopeId: null, period: 'day', metric: 'credits', amount: '100', action: 'block', fallbackModel: null,
+  })
+  assert.equal(creditQuota.status, 200)
+  assert.equal(creditQuota.body.amount, 100_000_000, '100 credits are stored as micro-credits')
+  assert.equal(creditQuota.body.metric, 'credits')
+  assert.equal((await api('PATCH', '/admin/api/quotas/' + creditQuota.body.id, { metric: 'tokens' })).status, 400, 'metric is immutable')
+  assert.equal((await api('PATCH', '/admin/api/quotas/' + creditQuota.body.id, { amount: '0.000001' })).body.amount, 1, 'one micro-credit survives editing')
+  for (const amount of ['0', '-1', 'abc', '1.0000001', Number.MAX_SAFE_INTEGER]) {
+    assert.equal((await api('PATCH', '/admin/api/quotas/' + creditQuota.body.id, { amount })).status, 400, JSON.stringify(amount))
+  }
+  const legacyQuota = await api('POST', '/admin/api/quotas', {
+    scopeType: 'member_default', scopeId: null, period: 'day', metric: 'cost', amount: '1', action: 'block', fallbackModel: null,
+  })
+  assert.equal(legacyQuota.status, 400)
+  assert.equal(legacyQuota.body.error, 'legacy_metric')
+  assert.equal((await api('DELETE', '/admin/api/quotas/' + creditQuota.body.id)).status, 200, 'remove the test block before the gateway accounting fixture')
 } finally {
   // Each app closes the pool it was given; the shared `db` is closed separately.
   await app?.close()

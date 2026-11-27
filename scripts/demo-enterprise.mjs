@@ -18,6 +18,8 @@ import { fileURLToPath } from 'node:url'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
+import { creditOf } from '../apps/server/src/metering.ts'
+import { DEFAULT_POLICY_RATES } from '../apps/server/src/policy.ts'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const COMMUNITY_INDEX = 'https://bruc3van.com/dsh-plugins/index.json'
@@ -219,16 +221,17 @@ async function seedDemoUsage({ store, metering }, upstreamBase) {
           status, httpStatus: status === 'ok' ? 200 : 502, error: status === 'ok' ? null : 'upstream_502', stopReason: status === 'ok' ? 'stop' : null,
           tokens: status === 'ok' ? tokens : { input: 0, cacheRead: 0, output: 0, reasoning: 0 },
           costMicros: status === 'ok' ? Math.round((tokens.input * micros(prices[model].input) + tokens.cacheRead * micros(prices[model].cacheRead ?? prices[model].input) + tokens.output * micros(prices[model].output)) / 1e6) : null,
+          creditsMicro: status === 'ok' ? creditOf(tokens, { ...DEFAULT_POLICY_RATES, updatedAt: 0 }, 1_000_000) : null,
           ttftMs: ttft, durationMs: ttft + Math.floor(tokens.output / (40 + rand() * 40) * 1000),
         })
       }
     }
   }
   // Limits: a company budget, a monthly cap per person, and a sales budget that falls back to the light model.
-  await metering.saveQuota(undefined, { scopeType: 'tenant', period: 'month', metric: 'cost', amount: 2000, action: 'block' })
-  await metering.saveQuota(undefined, { scopeType: 'member_default', period: 'month', metric: 'cost', amount: 30, action: 'block' })
+  await metering.saveQuota(undefined, { scopeType: 'tenant', period: 'month', metric: 'credits', amount: 2000, action: 'block' })
+  await metering.saveQuota(undefined, { scopeType: 'member_default', period: 'month', metric: 'credits', amount: 30, action: 'block' })
   const sales = (await store.departments()).find(dep => dep.name === '销售部')
-  await metering.saveQuota(undefined, { scopeType: 'department', scopeId: sales.id, period: 'month', metric: 'cost', amount: 80, action: 'fallback', fallbackModel: 'company-lite' })
+  await metering.saveQuota(undefined, { scopeType: 'department', scopeId: sales.id, period: 'month', metric: 'credits', amount: 80, action: 'fallback', fallbackModel: 'company-lite' })
   await metering.saveQuota(undefined, { scopeType: 'member_default', period: 'minute', metric: 'requests', amount: 30, action: 'block' })
 }
 

@@ -191,13 +191,13 @@ try {
   assert.equal(fell.headers.get('x-dsh-fallback-model'), 'cheap')
   assert.equal(vendorSeen.at(-1).model, 'vendor-mini', 'a spent fallback limit sends the request to the cheaper model')
   assert.equal((await admin('GET', '/admin/api/usage/requests?limit=1')).body[0].fallback_from, 'company-chat')
-  const own = (await admin('POST', '/admin/api/quotas', { scopeType: 'user', scopeId: person.id, period: 'day', metric: 'cost', amount: 0.001, action: 'block' })).body
+  const own = (await admin('POST', '/admin/api/quotas', { scopeType: 'user', scopeId: person.id, period: 'day', metric: 'credits', amount: 0.001, action: 'block' })).body
   const blocked = await llm(key, 'chat/completions', { model: 'company-chat', messages: [] })
   assert.equal(blocked.status, 429)
   assert.equal((await blocked.json()).error.type, 'quota_exceeded')
   assert.ok(Number(blocked.headers.get('retry-after')) > 0, 'a refused call says when to try again')
   const status = (await admin('GET', '/admin/api/users/' + person.id + '/quotas')).body
-  assert.deepEqual(status.map(item => [item.quota.metric, item.spent]).sort(), [['cost', true], ['tokens', true]])
+  assert.deepEqual(status.map(item => [item.quota.metric, item.spent]).sort(), [['credits', true], ['tokens', true]])
   const overview = (await admin('GET', '/admin/api/quotas')).body
   assert.equal(overview.find(item => item.quota.id === daily.id).people[0].userId, person.id, 'the limits page lists people who used 80% or more')
   await admin('DELETE', '/admin/api/quotas/' + own.id)
