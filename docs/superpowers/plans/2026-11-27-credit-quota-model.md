@@ -253,6 +253,10 @@ if (!parsedDatabase.pathname.startsWith('/dsh_test_')) throw new Error('The cont
 
 const db = await openDb(databaseUrl)
 try {
+  // The guard above proves this is a throwaway database; reset it so repeated
+  // runs and leftover state never change the fixed expectations below.
+  await db.run('DROP SCHEMA public CASCADE')
+  await db.run('CREATE SCHEMA public')
   await migrate(db)
   await migrate(db)
   const columns = await db.all('SELECT column_name AS name FROM information_schema.columns WHERE table_name = $1', ['gateway_requests'])
