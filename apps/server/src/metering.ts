@@ -373,15 +373,18 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
   const SUMS = "COUNT(*) AS requests, SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok, SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors, "
     + "SUM(CASE WHEN status = 'refused' THEN 1 ELSE 0 END) AS refused, SUM(input_tokens) AS input, SUM(cache_read_tokens) AS cache_read, "
     + 'SUM(output_tokens) AS output, SUM(reasoning_tokens) AS reasoning, SUM(cost_micros) AS cost, '
+    + 'SUM(credits_micro) AS credits, '
+    + "SUM(CASE WHEN status = 'ok' AND credits_micro IS NULL THEN 1 ELSE 0 END) AS uncredited, "
     + "SUM(CASE WHEN status = 'ok' AND cost_micros IS NULL THEN 1 ELSE 0 END) AS unpriced, COUNT(DISTINCT user_id) AS people, "
     + 'SUM(CASE WHEN fallback_from IS NOT NULL THEN 1 ELSE 0 END) AS fallbacks'
 
-  type Sums = { requests: number; ok: number; errors: number; refused: number; input: number; cacheRead: number; output: number; reasoning: number; tokens: number; costMicros: number; unpriced: number; people: number; fallbacks: number }
+  type Sums = { requests: number; ok: number; errors: number; refused: number; input: number; cacheRead: number; output: number; reasoning: number; tokens: number; costMicros: number; creditsMicro: number; uncredited: number; unpriced: number; people: number; fallbacks: number }
   const sums = (row: Record<string, unknown> | undefined): Sums => {
     const n = (key: string): number => Number(row?.[key] ?? 0) || 0
     return {
       requests: n('requests'), ok: n('ok'), errors: n('errors'), refused: n('refused'), input: n('input'), cacheRead: n('cache_read'), output: n('output'),
-      reasoning: n('reasoning'), tokens: n('input') + n('cache_read') + n('output'), costMicros: n('cost'), unpriced: n('unpriced'), people: n('people'), fallbacks: n('fallbacks'),
+      reasoning: n('reasoning'), tokens: n('input') + n('cache_read') + n('output'), costMicros: n('cost'), creditsMicro: n('credits'), uncredited: n('uncredited'),
+      unpriced: n('unpriced'), people: n('people'), fallbacks: n('fallbacks'),
     }
   }
 
@@ -424,7 +427,7 @@ export function createMetering(db: Db, tenantId: string, sealer: Sealer, config:
     const clause = where(filter)
     if (before !== undefined) { clause.params.push(before); clause.sql += ' AND started_at < $' + String(clause.params.length) }
     return db.all<Record<string, unknown>>('SELECT id, user_id, department_id, started_at, endpoint, model, served_model, upstream_id, fallback_from, client, stream, status, http_status, '
-      + 'error, stop_reason, input_tokens, cache_read_tokens, output_tokens, reasoning_tokens, cost_micros, ttft_ms, duration_ms FROM gateway_requests WHERE '
+      + 'error, stop_reason, input_tokens, cache_read_tokens, output_tokens, reasoning_tokens, cost_micros, credits_micro, ttft_ms, duration_ms FROM gateway_requests WHERE '
       + clause.sql + ' ORDER BY started_at DESC LIMIT ' + String(Math.max(1, Math.min(limit, 100_000))), clause.params)
   }
 

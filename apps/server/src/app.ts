@@ -878,13 +878,14 @@ export async function createApp(options: AppOptions): Promise<App> {
       return /[",\n\r]/.test(text) || /^[=+\-@]/.test(text) ? '"' + text.replace(/^([=+\-@])/, "'$1").replace(/"/g, '""') + '"' : text
     }
     const header = ['time', 'member', 'email', 'department', 'model', 'served_model', 'fallback_from', 'upstream', 'client', 'endpoint', 'stream', 'status', 'http_status', 'error', 'stop_reason',
-      'input_tokens', 'cache_read_tokens', 'output_tokens', 'reasoning_tokens', 'cost_yuan', 'ttft_ms', 'duration_ms']
+      'input_tokens', 'cache_read_tokens', 'output_tokens', 'reasoning_tokens', 'credits', 'legacy_cost_yuan', 'ttft_ms', 'duration_ms']
     const lines = [header.join(',')]
     for (const row of rows) {
       const person = people.get(String(row['user_id']))
       lines.push([new Date(Number(row['started_at'])).toISOString(), person?.name ?? row['user_id'], person?.email ?? '', departments.get(String(row['department_id'])) ?? '',
         row['model'], row['served_model'], row['fallback_from'], row['upstream_id'], row['client'], row['endpoint'], Number(row['stream']) === 1 ? 'yes' : 'no', row['status'], row['http_status'],
         row['error'], row['stop_reason'], row['input_tokens'], row['cache_read_tokens'], row['output_tokens'], row['reasoning_tokens'],
+        row['credits_micro'] === null ? '' : (Number(row['credits_micro']) / 1_000_000).toFixed(6),
         row['cost_micros'] === null ? '' : (Number(row['cost_micros']) / 1_000_000).toFixed(6), row['ttft_ms'], row['duration_ms']].map(cell).join(','))
     }
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'usage.exported', detail: { from: filter.from, to: filter.to, rows: rows.length } })

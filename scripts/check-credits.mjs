@@ -243,6 +243,30 @@ try {
   await db.run('ALTER TABLE billing_policy_offline RENAME TO billing_policy')
   billingRenamed = false
   assert.equal((await callModel()).status, 200, 'accounting recovers once the policy is readable again')
+  const summary = await api('GET', '/admin/api/usage/summary')
+  assert.equal(summary.body.totals.creditsMicro, 7_316_000, 'summary sums the four credited successes (0.236 + 2.36 + 2.36 + 2.36 credits)')
+  assert.equal(summary.body.totals.uncredited, 1, 'only the deliberately unpriced success counts as uncredited; failures and refusals do not')
+  assert.equal(summary.body.totals.costMicros, 0, 'legacy totals remain numeric and separate')
+  const requests = await api('GET', '/admin/api/usage/requests')
+  assert.ok(requests.body.some(row => Number(row.credits_micro) === 236_000), 'request rows expose credits_micro')
+  assert.ok(requests.body.some(row => row.credits_micro === null && row.status === 'error'), 'failed request rows have null credits')
+  const exported = await fetch(base + '/admin/api/usage/export', { headers: { cookie } })
+  const csv = await exported.text()
+  const header = csv.replace(/^\uFEFF/, '').split('\r\n')[0].split(',')
+  assert.ok(header.includes('credits'))
+  assert.ok(header.includes('legacy_cost_yuan'))
+  assert.ok(!header.includes('cost_yuan'))
+  assert.ok(csv.includes('0.236000'), 'CSV writes credits, not raw micro-credits')
+
+  // Legacy cost must keep accruing on failed requests, exactly as before this feature.
+  // Run this last so the summary and CSV assertions above keep their fixed values.
+  await db.run('UPDATE catalog_models SET input_price = $1, output_price = $2 WHERE tenant_id = $3 AND id = $4', [2_000_000, 8_000_000, 'policy-test', 'credited-chat'])
+  failUpstream = true
+  assert.equal((await callModel()).status, 500)
+  const failedCost = await latestRow()
+  assert.equal(failedCost.status, 'error')
+  assert.equal(failedCost.credits_micro, null, 'a failed request earns no credits')
+  assert.equal(Number(failedCost.cost_micros), 6_000, 'a failed request still accrues legacy cost from the catalog prices')
 } finally {
   // Each app closes the pool it was given; the shared `db` is closed separately.
   if (upstreamServer !== undefined) await new Promise(resolve => upstreamServer.close(resolve))
