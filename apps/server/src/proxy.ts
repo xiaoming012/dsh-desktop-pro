@@ -242,10 +242,18 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         servedModel: reply.model ?? null, stopReason: reply.stop ?? null, tokens,
         ttftMs: stream ? ttftMs : null, durationMs: Date.now() - startedAt,
       }, async () => {
-        // Credits only for a successful request. Policy and calculation run here so
-        // their failures share the same fail-closed counter as a failed write.
-        const policy = ok && entry !== undefined ? await store.policy() : null
-        const creditsMicro = ok && entry !== undefined && policy !== null ? creditOf(tokens, policy, entry.multiplier) : null
+        // Credits only for a successful request. A policy that cannot be read is an
+        // infrastructure failure and still stops forwarding, but a price that cannot be
+        // computed must never lose the usage row: record the request without credits.
+        let creditsMicro: number | null = null
+        if (ok && entry !== undefined) {
+          const policy = await store.policy()
+          try {
+            creditsMicro = creditOf(tokens, policy, entry.multiplier)
+          } catch (error) {
+            console.error('[gateway] could not price a request; recording it without credits', { model: entry.id, tokens }, error)
+          }
+        }
         // Legacy cost is unchanged, including on failed requests.
         const costMicros = entry === undefined ? null : costOf(tokens, {
           input: entry.prices.input === null ? null : Math.round(entry.prices.input * 1_000_000),

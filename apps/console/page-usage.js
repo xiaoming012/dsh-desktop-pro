@@ -1,11 +1,19 @@
 // Usage: requests, tokens and credits through the built-in gateway, by person, department, model and client.
 import { t, tf } from './i18n.js'
 import { api } from './api.js'
-import { compact, credits, duration, full, percent, shareBar, shiftDay } from './format.js'
+import { compact, credits, duration, full, percent, shareBar, shiftDay, yuan } from './format.js'
 import { badge, button, callout, empty, h, icon, pageHead, panel, select, table, tabs, timeCell } from './ui.js'
 
 const RANGES = [['1', t('今天')], ['7', t('7 天')], ['30', t('30 天')], ['90', t('90 天')]]
-const MEASURES = { credits: t('积分'), tokens: 'Token', requests: t('请求') }
+/** Credits are the current unit; legacy cost stays available while old records exist. */
+const MEASURES = { credits: t('积分'), tokens: 'Token', requests: t('请求'), cost: t('旧版费用') }
+
+/** One measure's value on a totals object or a grouped row. */
+function measureOf(measure, row) {
+  if (measure === 'credits') return row.creditsMicro
+  if (measure === 'cost') return row.costMicros
+  return measure === 'tokens' ? row.tokens : row.requests
+}
 
 /** The usage filter from the page's query: range plus optional person, department and model. */
 export function usageQuery(ctx) {
@@ -56,7 +64,7 @@ export async function render(ctx) {
     kpi(t('请求'), full(totals.requests), tf('成功率 {p}', { p: percent(totals.ok, totals.requests) })),
     kpi('Token', compact(totals.tokens), tf('输入 {i} · 输出 {o}', { i: compact(totals.input + totals.cacheRead), o: compact(totals.output) })),
     kpi(t('缓存命中'), percent(totals.cacheRead, totals.input + totals.cacheRead), tf('{n} Token 来自缓存', { n: compact(totals.cacheRead) })),
-    kpi(t('积分'), credits(totals.creditsMicro), totals.uncredited > 0 ? tf('另有 {n} 次请求未计积分', { n: full(totals.uncredited) }) : t('按基础汇率和模型倍率计算'), totals.uncredited > 0 ? 'warn' : ''),
+    kpi(t('积分'), credits(totals.creditsMicro), totals.uncredited > 0 ? tf('另有 {n} 次请求未计积分（未计价模型或升级前的历史）', { n: full(totals.uncredited) }) : t('按基础汇率和模型倍率计算'), totals.uncredited > 0 && totals.creditsMicro > 0 ? 'warn' : ''),
     kpi(t('活跃成员'), full(totals.people), totals.refused > 0 ? tf('被拦截 {n} 次', { n: full(totals.refused) }) : t('没有被拦截的请求')),
     kpi(t('首字延迟'), duration(totals.ttftP50), totals.ttftP95 === null ? t('流式请求的中位数') : tf('P95 {v}', { v: duration(totals.ttftP95) }) + (totals.outputSpeed ? ' · ' + tf('{n} Token/秒', { n: totals.outputSpeed }) : '')))
 
@@ -67,8 +75,8 @@ export async function render(ctx) {
     if (breakdown === 'model') return h('a', { href: here({ model: row.key }) }, h('div', { class: 'cell-title' }, modelName.get(row.key) ?? row.key), modelName.has(row.key) && h('div', { class: 'cell-sub mono' }, row.key))
     return row.key === null ? h('span', { class: 'faint' }, t('未知')) : h('span', { class: 'mono' }, row.key)
   }
-  const shareBase = measure === 'credits' ? totals.creditsMicro : measure === 'tokens' ? totals.tokens : totals.requests
-  const shareOf = (row) => (measure === 'credits' ? row.creditsMicro : measure === 'tokens' ? row.tokens : row.requests)
+  const shareBase = measureOf(measure, totals)
+  const shareOf = (row) => measureOf(measure, row)
 
   ctx.render([{ label: t('用量分析') }], [
     pageHead({
@@ -108,7 +116,9 @@ export async function render(ctx) {
         }),
         await requestsPanel(ctx, params, people, modelName),
       ],
-    callout('info', t('积分按基础汇率和实际服务模型的倍率计算。未登记、明确设为不计积分的模型，以及失败的请求不进入积分合计。')),
+    callout('info', measure === 'cost'
+      ? t('旧版费用按模型目录里保留的历史价格计算，仅用于核对升级前的记录；新增用量以积分为准。')
+      : t('积分按基础汇率和实际服务模型的倍率计算。未登记、明确设为不计积分的模型，以及失败的请求不进入积分合计。')),
   ])
 }
 
@@ -117,9 +127,9 @@ function trendChart(summary, measure) {
   const byDay = new Map(summary.series.map(row => [row.key, row]))
   const days = []
   for (let day = summary.from; day <= summary.to; day = shiftDay(day, 1)) days.push(day)
-  const value = (row) => (row === undefined ? 0 : measure === 'credits' ? row.creditsMicro : measure === 'tokens' ? row.tokens : row.requests)
+  const value = (row) => (row === undefined ? 0 : measureOf(measure, row))
   const max = Math.max(1, ...days.map(day => value(byDay.get(day))))
-  const format = (v) => (measure === 'credits' ? credits(v) : compact(v))
+  const format = (v) => (measure === 'credits' ? credits(v) : measure === 'cost' ? yuan(v) : compact(v))
   const columns = days.map(day => {
     const row = byDay.get(day)
     const bar = h('span', { class: 'chart-bar' })

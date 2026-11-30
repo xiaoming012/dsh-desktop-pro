@@ -324,17 +324,25 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer) {
 
   /**
    * The tenant's credit rates. Created lazily on first read with the defaults,
-   * so a deployment that never changes them needs no bootstrap step.
+   * so a deployment that never changes them needs no bootstrap step. The read is
+   * the common case — this runs once per billable request — so only a missing
+   * row writes anything.
    */
   async function policy(): Promise<Policy> {
-    const now = Date.now()
-    await db.run(
-      'INSERT INTO billing_policy (tenant_id, input_credits_per_million, cached_credits_per_million, output_credits_per_million, updated_at) '
-      + 'VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id) DO NOTHING',
-      [tenantId, DEFAULT_POLICY_RATES.inputCreditsPerMillion, DEFAULT_POLICY_RATES.cachedCreditsPerMillion, DEFAULT_POLICY_RATES.outputCreditsPerMillion, now])
-    const row = await db.get<{
+    const select = async (): Promise<{
+      input_credits_per_million: number; cached_credits_per_million: number; output_credits_per_million: number; updated_at: number
+    } | undefined> => db.get<{
       input_credits_per_million: number; cached_credits_per_million: number; output_credits_per_million: number; updated_at: number
     }>('SELECT input_credits_per_million, cached_credits_per_million, output_credits_per_million, updated_at FROM billing_policy WHERE tenant_id = $1', [tenantId])
+    let row = await select()
+    if (row === undefined) {
+      // Two first requests may race here; ON CONFLICT keeps the loser harmless.
+      await db.run(
+        'INSERT INTO billing_policy (tenant_id, input_credits_per_million, cached_credits_per_million, output_credits_per_million, updated_at) '
+        + 'VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id) DO NOTHING',
+        [tenantId, DEFAULT_POLICY_RATES.inputCreditsPerMillion, DEFAULT_POLICY_RATES.cachedCreditsPerMillion, DEFAULT_POLICY_RATES.outputCreditsPerMillion, Date.now()])
+      row = await select()
+    }
     if (row === undefined) throw new Error('billing policy missing')
     return {
       inputCreditsPerMillion: Number(row.input_credits_per_million),

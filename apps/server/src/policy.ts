@@ -1,3 +1,5 @@
+import { HttpError } from './http.ts'
+
 export interface PolicyRates {
   inputCreditsPerMillion: number
   cachedCreditsPerMillion: number
@@ -13,8 +15,6 @@ export const DEFAULT_POLICY_RATES: PolicyRates = {
 }
 
 export const POLICY_FIELDS = ['inputCreditsPerMillion', 'cachedCreditsPerMillion', 'outputCreditsPerMillion'] as const
-
-import { HttpError } from './http.ts'
 
 /** Validate a partial policy update. Unknown fields and an empty patch are errors. */
 export function validatePolicyPatch(value: unknown): Partial<PolicyRates> {

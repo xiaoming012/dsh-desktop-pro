@@ -8,6 +8,11 @@
  * no RETURNING, no JSON operators. Timestamps are epoch milliseconds,
  * booleans are 0/1 integers, structured values are JSON text. Keeping to that
  * subset is what lets other relational databases be added later.
+ *
+ * One documented exception: migration 8 adds a `CHECK` constraint to a priced
+ * catalog column so the stored multiplier can never be zero or negative, even
+ * if a future writer bypasses `parseScaledDecimal`. Both engines accept it;
+ * a third engine would need the constraint reshaped into its own syntax.
  * @module @dsh-desktop-pro/server/db
  */
 

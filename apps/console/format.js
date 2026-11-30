@@ -28,9 +28,6 @@ export function yuan(micros) {
   return '¥' + value.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits })
 }
 
-/** Yuan per million tokens, as entered in the catalog. */
-export const price = (value) => (value === null || value === undefined ? '—' : '¥' + Number(value).toLocaleString(undefined, { maximumFractionDigits: 4 }))
-
 export function percent(part, whole) {
   if (!whole) return '—'
   const value = part / whole * 100
@@ -91,7 +88,7 @@ export function creditInput(micros) {
 export function parseCreditInput(text) {
   const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(String(text).trim())
   if (match === null) throw new Error(t('请输入大于 0 的数字，最多 6 位小数。'))
-  const scaled = BigInt(match[1]) * 1_000_000n + BigInt((match[2] ?? '').padEnd(6, '0') || '0')
+  const scaled = BigInt(match[1]) * 1_000_000n + BigInt((match[2] ?? '').padEnd(6, '0'))
   if (scaled <= 0n || scaled > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(t('请输入大于 0 且在允许范围内的数字。'))
   return Number(scaled)
 }

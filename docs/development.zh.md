@@ -66,7 +66,8 @@ pnpm run e2e            # 发送真实请求并验证流式回复
 - 开发时用 `DSH_DESKTOP_MANAGED_DIR` 指向一个临时目录，代替系统目录（打包版忽略这个变量）。
 - 服务端：`pnpm run server`（默认 SQLite，存在 `./data`）。需要的环境变量见 `deploy/.env.example`；试用时可以加 `DSH_DEV_LOGIN=1 DSH_BOOTSTRAP_TOKEN=…`。控制台在 `/console/`。
 - 检查：`check:protocol`（协议）、`check:enterprise`（对账、托管来源、签名文件）、`check:server`（服务端全流程；设置 `DSH_CHECK_DATABASE_URL=postgres://…` 时跑 PostgreSQL）、`check:gateway`（内置模型网关）、`check:enterprise-file` 和 `check:enterprise-server`（真实 Electron 窗口里的文件模式与服务端模式，包括通过官方界面发出第一条消息）。
-- `check:credits` 需要设置 `DSH_CHECK_DATABASE_URL`，并指向一个**空的、名字以 `dsh_test_` 开头**的 PostgreSQL 数据库；脚本每次运行都会重建 public schema。不要指向共享库或生产库。`check:server`、`check:gateway`、`check:console-auth` 反过来要在清掉这个环境变量后运行（它们默认用 SQLite）。
+- `check:credits` 分两部分：积分公式和控制台静态检查总是跑；接数据库的那部分需要 `DSH_CHECK_DATABASE_URL` 指向一个名字以 `dsh_test_` 开头的 PostgreSQL 数据库。没有设置时它会打印一行跳过并正常退出，所以本地打包不需要数据库。CI 里请加上 `DSH_REQUIRE_CREDITS_DB=1`，让缺少数据库变成失败。数据库里已经有表时脚本不会重建，必须先设置 `DSH_CHECK_DATABASE_RESET=1` 才会清空 public schema——重建是破坏性操作，要显式请求。不要指向共享库或生产库。
+- `check:server`、`check:gateway`、`check:console-auth` 用 SQLite，运行前请清掉 `DSH_CHECK_DATABASE_URL`。
 - 文件模式签名：`node scripts/org-key.mjs generate|sign`。
 
 ### 预置插件订阅（开发）

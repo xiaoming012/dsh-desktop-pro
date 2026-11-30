@@ -1,7 +1,7 @@
 import { t, tf } from './i18n.js'
 import { api } from './api.js'
 import { creditInput, parseCreditInput } from './format.js'
-import { badge, busy, button, callout, copyButton, field, h, icon, pageHead, panel, tabs, toast } from './ui.js'
+import { badge, busy, button, callout, confirmAction, copyButton, field, h, icon, pageHead, panel, tabs, toast } from './ui.js'
 
 const PLATFORMS = {
   macos: {
@@ -163,9 +163,18 @@ export async function renderBilling(ctx) {
     outputCreditsPerMillion: creditInput(policy.outputCreditsPerMillion),
   }
   const writable = ctx.canWrite()
+  const RATE_LABEL = { inputCreditsPerMillion: t('输入'), cachedCreditsPerMillion: t('缓存命中'), outputCreditsPerMillion: t('输出') }
   const save = async () => {
     // The API stores scaled integers; the editor shows decimal credits.
     const payload = Object.fromEntries(Object.entries(draft).map(([key, value]) => [key, parseCreditInput(value)]))
+    // One wrong digit multiplies every new bill by ten; make an order-of-magnitude
+    // change something the administrator has to confirm on purpose.
+    const jumps = Object.keys(payload).filter(key => policy[key] > 0 && (payload[key] >= policy[key] * 10 || payload[key] * 10 <= policy[key]))
+    if (jumps.length > 0 && !await confirmAction({
+      title: t('确认大幅调整积分汇率'),
+      text: tf('{fields} 的变化超过 10 倍。保存后所有新请求都按新汇率计积分，历史记录不受影响。', { fields: jumps.map(key => RATE_LABEL[key]).join('、') }),
+      confirmLabel: t('确认保存'),
+    })) return
     await api('PUT', '/admin/api/policy', payload)
     toast(t('已保存积分汇率'))
     ctx.refresh()

@@ -15,7 +15,7 @@ export function parseScaledDecimal(value: unknown, maxScaled: number, code = 'in
   const text = typeof value === 'string' ? value.trim() : typeof value === 'number' ? String(value) : ''
   const match = DECIMAL.exec(text)
   if (match === null) throw new HttpError(400, code)
-  const scaled = BigInt(match[1] ?? '0') * SCALE + BigInt((match[2] ?? '').padEnd(6, '0') || '0')
+  const scaled = BigInt(match[1] ?? '0') * SCALE + BigInt((match[2] ?? '').padEnd(6, '0'))
   if (scaled <= 0n || scaled > BigInt(maxScaled) || scaled > BigInt(Number.MAX_SAFE_INTEGER)) throw new HttpError(400, code)
   return Number(scaled)
 }
