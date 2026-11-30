@@ -90,7 +90,7 @@ svg.icon { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: no
 .menu button, .menu a { display: flex; width: 100%; align-items: center; gap: 8px; text-align: left; border: 0; background: transparent; font: inherit; color: var(--text); padding: 7px 10px; border-radius: var(--radius-sm); cursor: pointer; }
 .menu button:hover, .menu a:hover { background: var(--hover); text-decoration: none; }
 
-.content { padding: 24px 32px 96px; max-width: 1280px; width: 100%; }
+.content { padding: 24px 32px 96px; max-width: 1680px; width: 100%; margin: 0 auto; }
 
 /* ---------- page header ---------- */
 .page-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 20px; }
